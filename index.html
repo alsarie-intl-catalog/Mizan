@@ -242,19 +242,84 @@ function installmentPaid(state,installmentId){
   return state.transactions.filter(t=>t.type==="installment_payment"&&t.installmentId===installmentId)
     .reduce((s,t)=>s+(t.amountMinor||0),0);
 }
+function isFlexibleAsset(asset){
+  return !!asset&&asset.method==="installments"&&asset.paymentType==="flexible";
+}
+function assetDownPaid(state,asset){
+  return state.transactions.filter(t=>t.type==="asset_purchase"&&t.assetId===asset.id)
+    .reduce((sum,t)=>sum+(t.amountMinor||0),0);
+}
+/* principal paid toward the liability (fixed installments + flexible payments);
+   fees are never principal */
+function assetPrincipalPaid(state,asset){
+  return state.transactions.filter(t=>t.type==="installment_payment"&&t.assetId===asset.id)
+    .reduce((sum,t)=>sum+(t.amountMinor||0),0);
+}
+/* total principal owed under a flexible arrangement (price minus down payment,
+   or the exact remaining+paid captured at conversion time) */
+function flexibleObligation(state,asset){
+  if(asset.flexibleObligationMinor!=null)return Math.max(0,asset.flexibleObligationMinor);
+  return Math.max(0,(asset.purchasePriceMinor||0)-assetDownPaid(state,asset));
+}
 function assetLiability(state,asset){
   if(!asset||asset.method!=="installments")return 0;
+  if(isFlexibleAsset(asset))
+    return Math.max(0,flexibleObligation(state,asset)-assetPrincipalPaid(state,asset));
   let remaining=0;
   for(const inst of state.installments.filter(i=>i.assetId===asset.id))
     remaining+=Math.max(0,(inst.amountMinor||0)-installmentPaid(state,inst.id));
   return remaining;
 }
 function assetPaid(state,asset){
-  const down=state.transactions.filter(t=>t.type==="asset_purchase"&&t.assetId===asset.id)
-    .reduce((s,t)=>s+(t.amountMinor||0),0);
-  const inst=state.transactions.filter(t=>t.type==="installment_payment"&&t.assetId===asset.id)
-    .reduce((s,t)=>s+(t.amountMinor||0),0);
-  return down+inst;
+  return assetDownPaid(state,asset)+assetPrincipalPaid(state,asset);
+}
+/* max flexible payment allowed now (editing a payment frees its own amount) */
+function flexiblePaymentLimit(state,asset,excludeTxId){
+  let limit=assetLiability(state,asset);
+  if(excludeTxId){
+    const tx=state.transactions.find(t=>t.id===excludeTxId);
+    if(tx&&tx.assetId===asset.id)limit+=tx.amountMinor||0;
+  }
+  return limit;
+}
+/* fixed schedule -> flexible: schedule rows are removed, every paid payment
+   (transaction) is preserved, and the remaining balance is preserved exactly */
+function convertAssetToFlexible(state,asset,targetDate,monthlyMinor){
+  if(!asset||asset.method!=="installments")return 0;
+  const remaining=assetLiability(state,asset);
+  const paidPrincipal=assetPrincipalPaid(state,asset);
+  asset.paymentType="flexible";
+  asset.flexibleObligationMinor=paidPrincipal+remaining;
+  asset.flexibleTargetDate=targetDate||asset.flexibleTargetDate||"";
+  asset.flexibleMonthlyMinor=monthlyMinor!=null?monthlyMinor:(asset.flexibleMonthlyMinor||0);
+  state.installments=state.installments.filter(i=>i.assetId!==asset.id);
+  return remaining;
+}
+/* flexible -> fixed: generate a fresh schedule for exactly what remains */
+function convertAssetToFixed(state,asset,count,firstDueISO,stepMonths){
+  if(!asset||asset.method!=="installments")return 0;
+  const remaining=assetLiability(state,asset);
+  asset.paymentType="fixed";
+  asset.flexibleTargetDate="";asset.flexibleMonthlyMinor=0;
+  delete asset.flexibleObligationMinor;
+  state.installments=state.installments.filter(i=>i.assetId!==asset.id);
+  for(const row of buildSchedule(remaining,count,firstDueISO,stepMonths))
+    state.installments.push({id:uid(),assetId:asset.id,dueDate:row.dueDate,amountMinor:row.amountMinor});
+  return remaining;
+}
+/* graceful migration: old records get defaults, nothing is dropped */
+function migrateState(state){
+  if(!state||typeof state!=="object")return state;
+  for(const k of ["accounts","transactions","assets","installments","debts","budgets","goals","recurring","rates","categories","currencies"])
+    if(!Array.isArray(state[k]))state[k]=[];
+  for(const asset of state.assets){
+    if(asset.method==="installments"&&!asset.paymentType)asset.paymentType="fixed";
+    if(asset.flexibleTargetDate==null)asset.flexibleTargetDate="";
+    if(asset.flexibleMonthlyMinor==null)asset.flexibleMonthlyMinor=0;
+    if(isFlexibleAsset(asset)&&asset.flexibleObligationMinor==null)
+      asset.flexibleObligationMinor=Math.max(0,(asset.purchasePriceMinor||0)-assetDownPaid(state,asset));
+  }
+  return state;
 }
 function debtPaid(state,debtId){
   return state.transactions.filter(t=>(t.type==="debt_collect"||t.type==="debt_repay")&&t.debtId===debtId)
@@ -345,7 +410,7 @@ function idbSet(key,value){
 async function save(){await idbSet(STATE_KEY,JSON.parse(JSON.stringify(S)))}
 async function loadState(){
   const saved=await idbGet(STATE_KEY);
-  S=saved&&saved.version?Object.assign(defaultState(),saved):defaultState();
+  S=migrateState(saved&&saved.version?Object.assign(defaultState(),saved):defaultState());
   if(!saved)await save();
 }
 /* ---------- small UI helpers ---------- */
@@ -380,6 +445,13 @@ const ACCOUNT_TYPES={bank:"حساب بنكي",cash:"نقدية",wallet:"محفظ
 const ASSET_TYPES={property:"عقار/شقة",land:"أرض",car:"سيارة",investment:"استثمار",furniture:"أثاث",personal:"ممتلكات شخصية",other:"أصل آخر"};
 /* converted total of a per-currency field, with unconverted warning */
 function totalInBase(field){
+  if(flexibleAssets.length){
+    html+='<div class="card" style="margin-top:16px"><h3>دفعات مرنة — بدون جدول أو استحقاق</h3>'+
+      flexibleAssets.map(a=>'<div class="list-item"><span><b>'+esc(a.name)+"</b>"+
+        ' <span class="muted small">المتبقي '+esc(fmtMoney(assetLiability(S,a),a.currency))+
+        (a.flexibleTargetDate?" — هدف الإنهاء "+esc(a.flexibleTargetDate)+" (غير ملزم)":"")+
+        '</span></span><button class="btn small" data-act="pay-flexible" data-id="'+a.id+'">تسجيل دفعة</button></div>').join("")+"</div>";
+  }
   const nw=netWorthByCurrency(S);
   return convertMap(S,nw,base(),field);
 }
@@ -406,7 +478,7 @@ function upcomingInstallments(days){
   return S.installments.map(inst=>{
       const paid=installmentPaid(S,inst.id), rem=Math.max(0,inst.amountMinor-paid);
       return {inst,rem,asset:assetById(inst.assetId)};
-    }).filter(x=>x.rem>0&&x.inst.dueDate<=limit)
+    }).filter(x=>x.rem>0&&x.inst.dueDate<=limit&&x.asset&&!isFlexibleAsset(x.asset))
     .sort((a,b)=>a.inst.dueDate<b.inst.dueDate?-1:1);
 }
 function alerts(){
@@ -513,7 +585,7 @@ const VIEWS=[
   {id:"accounts",icon:"🏦",label:"الحسابات",sub:"بنكية ونقدية ومحافظ وادخار"},
   {id:"transactions",icon:"🧾",label:"العمليات",sub:"دخل ومصروفات وتحويلات"},
   {id:"assets",icon:"🏠",label:"الأصول والعقارات",sub:"ممتلكاتك وقيمتها الحالية"},
-  {id:"installments",icon:"📅",label:"الأقساط",sub:"جداول السداد والاستحقاقات"},
+  {id:"installments",icon:"📅",label:"الأقساط والدفعات",sub:"أقساط ثابتة بجدول، ودفعات مرنة حسب المتوفر"},
   {id:"debts",icon:"🤝",label:"الديون والمستحقات",sub:"لك وعليك، بدفعات جزئية"},
   {id:"budgets",icon:"🎯",label:"الميزانيات والأهداف",sub:"حدود إنفاق وأهداف ادخار"},
   {id:"reports",icon:"📊",label:"التقارير",sub:"تقارير وتصدير CSV وطباعة PDF"},
@@ -555,15 +627,19 @@ function viewDashboard(){
   const upcomingTotal=upcoming.reduce((s,x)=>{
     const cv=convertMinor(S,x.rem,x.asset?x.asset.currency:base(),base());return s+(cv||0)},0);
   const grossAssets=accT.total+assetsT.total+recT.total;
+  const flexibleAssets=S.assets.filter(a=>isFlexibleAsset(a)&&assetLiability(S,a)>0);
+  const flexibleTotal=flexibleAssets.reduce((sum,a)=>{
+    const cv=convertMinor(S,assetLiability(S,a),a.currency,base());return sum+(cv||0)},0);
   let html='<div class="grid kpis">'+
     kpi("صافي الثروة",net.total,"الأصول − الالتزامات",true)+
     kpi("إجمالي الأصول",grossAssets,"حسابات + أصول + مستحقات")+
-    kpi("إجمالي الالتزامات",liaT.total,"أقساط وديون مستحقة عليك")+
+    kpi("إجمالي الالتزامات",liaT.total,"أقساط ودفعات مرنة وديون عليك")+
     kpi("السيولة (حسابات)",accT.total,S.accounts.length+" حساب")+
     kpi("مستحقات لدى الآخرين",recT.total,"")+
     kpi("دخل "+monthLabel(ym),flow.income,"")+
     kpi("مصروفات "+monthLabel(ym),flow.expense,"صافي الشهر: "+fmtMoney(flow.net,base()))+
-    kpi("أقساط خلال 30 يوماً",upcomingTotal,upcoming.length+" قسط")+"</div>";
+    kpi("أقساط ثابتة خلال 30 يوماً",upcomingTotal,upcoming.length+" قسط بجدول")+
+    kpi("دفعات مرنة متبقية",flexibleTotal,flexibleAssets.length+" التزام بدون جدول — حسب المتوفر")+"</div>";
   html+=unconvertedNote(net.unconverted.concat(flow.unconverted));
   if(!S.accounts.length&&!S.assets.length&&!S.debts.length){
     html+='<div class="card" style="margin-top:16px"><div class="empty"><span class="big">⚖</span>'+
@@ -633,13 +709,14 @@ function txRow(t){
   else if(acc)detail+=" ("+esc(acc.name)+")";
   const cat=t.categoryId?(catById(t.categoryId)||{}).name:"";
   return "<tr><td>"+esc(t.date)+'</td><td><span class="badge'+
-    (t.type==="expense"?" red":t.type==="income"?"":" grey")+'">'+TX_LABELS[t.type]+"</span></td>"+
+    (t.type==="expense"?" red":t.type==="income"?"":" grey")+'">'+(t.flexible?"دفعة مرنة":TX_LABELS[t.type])+"</span></td>"+
     "<td>"+detail+(cat?' <span class="muted small">— '+esc(cat)+"</span>":"")+
     (t.feeMinor?' <span class="muted small">(رسوم '+esc(fmtMoney(t.feeMinor,t.currency))+")</span>":"")+
     (t.attachment?' <a href="'+t.attachment+'" download="'+esc(t.attachmentName||"receipt")+'">📎 مرفق</a>':"")+"</td>"+
     '<td class="'+(sign==="+"?"pos":"neg")+'">'+sign+money(t.amountMinor,t.currency)+"</td>"+
     '<td><div class="item-actions">'+
-    (["income","expense","transfer"].includes(t.type)?
+    (t.flexible?'<button class="btn small ghost" data-act="edit-flexible-payment" data-id="'+t.id+'">تعديل</button>'
+      :["income","expense","transfer"].includes(t.type)?
       '<button class="btn small ghost" data-act="edit-tx" data-id="'+t.id+'">تعديل</button>':"")+
     '<button class="btn small ghost" data-act="del-tx" data-id="'+t.id+'">حذف</button></div></td></tr>';
 }
@@ -689,12 +766,16 @@ function viewAssets(){
   let list=S.assets;
   if(assetFilter==="property")list=list.filter(a=>a.type==="property"||a.type==="land");
   if(assetFilter==="other")list=list.filter(a=>a.type!=="property"&&a.type!=="land");
-  if(!list.length)return html+'<div class="card"><div class="empty"><span class="big">🏠</span>لا أصول بعد. سجّل عقاراً أو سيارة أو استثماراً، نقداً أو بالأقساط.</div></div>';
+  if(!list.length)return html+'<div class="card"><div class="empty"><span class="big">🏠</span>لا أصول بعد. سجّل عقاراً أو سيارة أو استثماراً، نقداً أو بأقساط ثابتة أو بدفعات مرنة حسب المتوفر.</div></div>';
   html+='<div class="grid cols2">'+list.map(a=>{
     const liab=assetLiability(S,a),paid=assetPaid(S,a);
     const vals=(a.valuations||[]).slice().sort((x,y)=>x.date<y.date?1:-1);
+    const flex=isFlexibleAsset(a);
+    const settledPct=a.purchasePriceMinor?Math.min(100,Math.round(paid/a.purchasePriceMinor*100)):100;
     return '<div class="card"><div class="row-between"><h3 style="margin:0">'+esc(a.name)+'</h3>'+
-      '<span class="badge">'+esc(ASSET_TYPES[a.type]||a.type)+"</span></div>"+
+      '<span class="badge">'+esc(ASSET_TYPES[a.type]||a.type)+"</span>"+
+      (a.method==="installments"?'<span class="badge '+(flex?"amber":"grey")+'">'+
+        (flex?"دفعات مرنة — حسب المتوفر":"أقساط ثابتة بجدول")+"</span>":"")+"</div>"+
       '<div class="kpi"><div class="value">'+esc(fmtMoney(a.currentValueMinor,a.currency))+"</div>"+
       '<div class="hint">القيمة الحالية التقديرية</div></div>'+
       '<table><tr><td>قيمة الشراء</td><td>'+money(a.purchasePriceMinor,a.currency)+"</td></tr>"+
@@ -702,42 +783,93 @@ function viewAssets(){
       (liab?"<tr><td>المتبقي (التزام)</td><td class='neg'>"+money(liab,a.currency)+"</td></tr>":"")+
       (a.seller?"<tr><td>البائع</td><td>"+esc(a.seller)+"</td></tr>":"")+
       (a.purchaseDate?"<tr><td>تاريخ الشراء</td><td>"+esc(a.purchaseDate)+"</td></tr>":"")+"</table>"+
+      (flex&&liab>=0?'<div class="progress"><i style="width:'+settledPct+'%"></i></div>'+
+        '<div class="small muted">سُدد '+settledPct+'% من قيمة الشراء — دون جدول أو مواعيد استحقاق'+
+        (a.flexibleTargetDate?" — هدف الإنهاء "+esc(a.flexibleTargetDate)+" (غير ملزم)":"")+
+        (a.flexibleMonthlyMinor?" — متوقع شهرياً نحو "+esc(fmtMoney(a.flexibleMonthlyMinor,a.currency))+" (غير ملزم)":"")+"</div>":"")+
       (a.notes?'<p class="muted small">'+esc(a.notes)+"</p>":"")+
       (vals.length?'<p class="small muted">سجل التقييم: '+vals.slice(0,5).map(v=>
         esc(v.date)+": "+esc(fmtMoney(v.valueMinor,a.currency))).join(" ← ")+"</p>":"")+
       '<div class="item-actions" style="margin-top:10px">'+
+      (flex&&liab>0?'<button class="btn small" data-act="pay-flexible" data-id="'+a.id+'">تسجيل دفعة</button>':"")+
+      (a.method==="installments"&&!flex?'<button class="btn small ghost" data-act="convert-flexible" data-id="'+a.id+'">تحويل إلى دفعات مرنة</button>':"")+
+      (flex?'<button class="btn small ghost" data-act="convert-fixed" data-id="'+a.id+'">تحويل إلى أقساط ثابتة</button>':"")+
       '<button class="btn small ghost" data-act="revalue-asset" data-id="'+a.id+'">تحديث القيمة</button>'+
       '<button class="btn small ghost" data-act="edit-asset" data-id="'+a.id+'">تعديل</button>'+
       '<button class="btn small ghost" data-act="del-asset" data-id="'+a.id+'">حذف</button></div></div>';
   }).join("")+"</div>";
   return html;
 }
+function flexibleCard(a){
+  const rem=assetLiability(S,a),paid=assetPaid(S,a);
+  const pct=a.purchasePriceMinor?Math.min(100,Math.round(paid/a.purchasePriceMinor*100)):100;
+  const history=S.transactions.filter(t=>t.assetId===a.id&&t.type==="installment_payment")
+    .sort((x,y)=>x.date<y.date?1:x.date>y.date?-1:(y.createdAt||0)-(x.createdAt||0));
+  return '<div class="card" style="margin-bottom:16px"><div class="row-between"><h3 style="margin:0">'+
+    esc(a.name)+'</h3><span class="badge amber">دفعات مرنة — حسب المتوفر</span></div>'+
+    '<div class="kpi"><div class="value neg">'+esc(fmtMoney(rem,a.currency))+'</div>'+
+    '<div class="hint">المتبقي — دون جدول، دون مواعيد استحقاق، دون تنبيهات تأخير</div></div>'+
+    '<div class="progress"><i style="width:'+pct+'%"></i></div>'+
+    '<div class="small muted">سُدد '+pct+'% — المدفوع '+esc(fmtMoney(paid,a.currency))+
+    ' من قيمة الشراء '+esc(fmtMoney(a.purchasePriceMinor,a.currency))+
+    (a.flexibleTargetDate?" — هدف الإنهاء "+esc(a.flexibleTargetDate)+" (غير ملزم)":"")+
+    (a.flexibleMonthlyMinor?" — متوقع شهرياً نحو "+esc(fmtMoney(a.flexibleMonthlyMinor,a.currency))+" (غير ملزم، للتخطيط فقط)":"")+"</div>"+
+    '<p class="small" style="color:var(--amber)">⚠ تنبيه ازدواج: إن كان نفس هذا الالتزام مسجلاً أيضاً في «الديون والمستحقات» فاحتفظ بسجل واحد فقط، وإلا سيُحتسب الالتزام مرتين في صافي ثروتك. الموصى به إبقاء هذا السجل المرتبط بالأصل لأنه مربوط بقيمة العقار، وحذف/تصفير سجل الدين المكرر بعد التأكد — لن يُحذف أي شيء تلقائياً.</p>'+
+    (history.length?'<div style="margin-top:8px"><b class="small">سجل الدفعات</b>'+
+      history.map(t=>'<div class="list-item"><span>'+esc(t.date)+" — "+
+        (t.flexible?"دفعة مرنة":"دفعة سابقة")+(t.description?" — "+esc(t.description):"")+
+        (t.notes?' <span class="muted small">'+esc(t.notes)+"</span>":"")+
+        (t.feeMinor?' <span class="muted small">(رسوم '+esc(fmtMoney(t.feeMinor,a.currency))+")</span>":"")+
+        '</span><span class="item-actions"><b>'+money(t.amountMinor,a.currency)+"</b>"+
+        '<button class="btn small ghost" data-act="edit-flexible-payment" data-id="'+t.id+'">تعديل</button>'+
+        '<button class="btn small ghost" data-act="del-flexible-payment" data-id="'+t.id+'">حذف</button></span></div>').join("")+"</div>"
+      :'<p class="muted small">لا دفعات مسجلة بعد على هذا الالتزام.</p>')+
+    '<div class="item-actions" style="margin-top:12px">'+
+    (rem>0?'<button class="btn" data-act="pay-flexible" data-id="'+a.id+'">＋ تسجيل دفعة</button>'
+      :'<span class="badge">تم السداد بالكامل ✓</span>')+
+    '<button class="btn ghost" data-act="convert-fixed" data-id="'+a.id+'">تحويل إلى أقساط ثابتة بجدول</button>'+
+    '<button class="btn ghost" data-act="edit-asset" data-id="'+a.id+'">تعديل الأصل</button></div></div>';
+}
 function viewInstallments(){
   const today=todayISO();
-  const assetsWith=S.assets.filter(a=>S.installments.some(i=>i.assetId===a.id));
-  if(!assetsWith.length)return '<div class="card"><div class="empty"><span class="big">📅</span>'+
-    "لا جداول أقساط بعد. عند إضافة عقار أو أصل بالتقسيط سيُنشأ الجدول تلقائياً هنا."+
-    '<br><br><button class="btn" data-act="add-asset">＋ أضف أصلاً بالتقسيط</button></div></div>';
-  return assetsWith.map(a=>{
-    const rows=S.installments.filter(i=>i.assetId===a.id)
-      .sort((x,y)=>x.dueDate<y.dueDate?-1:1).map((inst,idx)=>{
-        const paid=installmentPaid(S,inst.id),rem=Math.max(0,inst.amountMinor-paid);
-        const status=rem===0?'<span class="badge">مسدد ✓</span>'
-          :inst.dueDate<today?'<span class="badge red">متأخر</span>'
-          :inst.dueDate<=addDaysISO(today,30)?'<span class="badge amber">قريب</span>'
-          :'<span class="badge grey">قادم</span>';
-        return "<tr><td>"+(idx+1)+"</td><td>"+esc(inst.dueDate)+"</td><td>"+
-          money(inst.amountMinor,a.currency)+"</td><td>"+money(paid,a.currency)+"</td><td>"+
-          money(rem,a.currency)+"</td><td>"+status+"</td><td>"+
-          (rem>0?'<button class="btn small" data-act="pay-installment" data-id="'+inst.id+'">سداد</button>':"")+
-          "</td></tr>";
-      }).join("");
-    return '<div class="card" style="margin-bottom:16px"><div class="row-between"><h3 style="margin:0">'+
-      esc(a.name)+'</h3><span class="muted">المتبقي: <b class="neg">'+
-      esc(fmtMoney(assetLiability(S,a),a.currency))+"</b></span></div>"+
-      '<div style="overflow:auto"><table><tr><th>#</th><th>الاستحقاق</th><th>القسط</th><th>المدفوع</th><th>المتبقي</th><th>الحالة</th><th></th></tr>'+
-      rows+"</table></div></div>";
-  }).join("");
+  const flexibleAssets=S.assets.filter(a=>isFlexibleAsset(a));
+  const fixedAssets=S.assets.filter(a=>a.method==="installments"&&!isFlexibleAsset(a)
+    &&S.installments.some(i=>i.assetId===a.id));
+  if(!flexibleAssets.length&&!fixedAssets.length)
+    return '<div class="card"><div class="empty"><span class="big">📅</span>'+
+    "لا أقساط أو دفعات مرنة بعد. عند إضافة عقار أو أصل بالتقسيط اختر: أقساط ثابتة بجدول، أو دفعات مرنة بدون جدول تدفعها حسب المتوفر معك."+
+    '<br><br><button class="btn" data-act="add-asset">＋ أضف أصلاً بالتقسيط أو بدفعات مرنة</button></div></div>';
+  let html="";
+  if(flexibleAssets.length){
+    html+='<h3 style="margin:4px 0 12px">دفعات مرنة — بدون جدول (حسب المتوفر)</h3>'+
+      flexibleAssets.map(flexibleCard).join("");
+  }
+  if(fixedAssets.length){
+    html+='<h3 style="margin:18px 0 12px">أقساط ثابتة بجدول</h3>';
+    html+=fixedAssets.map(a=>{
+      const rows=S.installments.filter(i=>i.assetId===a.id)
+        .sort((x,y)=>x.dueDate<y.dueDate?-1:1).map((inst,idx)=>{
+          const paid=installmentPaid(S,inst.id),rem=Math.max(0,inst.amountMinor-paid);
+          const status=rem===0?'<span class="badge">مسدد ✓</span>'
+            :inst.dueDate<today?'<span class="badge red">متأخر</span>'
+            :inst.dueDate<=addDaysISO(today,30)?'<span class="badge amber">قريب</span>'
+            :'<span class="badge grey">قادم</span>';
+          return "<tr><td>"+(idx+1)+"</td><td>"+esc(inst.dueDate)+"</td><td>"+
+            money(inst.amountMinor,a.currency)+"</td><td>"+money(paid,a.currency)+"</td><td>"+
+            money(rem,a.currency)+"</td><td>"+status+"</td><td>"+
+            (rem>0?'<button class="btn small" data-act="pay-installment" data-id="'+inst.id+'">سداد</button>':"")+
+            "</td></tr>";
+        }).join("");
+      return '<div class="card" style="margin-bottom:16px"><div class="row-between"><h3 style="margin:0">'+
+        esc(a.name)+'</h3><span class="muted">المتبقي: <b class="neg">'+
+        esc(fmtMoney(assetLiability(S,a),a.currency))+"</b></span></div>"+
+        '<div style="overflow:auto"><table><tr><th>#</th><th>الاستحقاق</th><th>القسط</th><th>المدفوع</th><th>المتبقي</th><th>الحالة</th><th></th></tr>'+
+        rows+"</table></div>"+
+        '<div class="item-actions" style="margin-top:12px">'+
+        '<button class="btn ghost" data-act="convert-flexible" data-id="'+a.id+'">تحويل إلى دفعات مرنة (بدون جدول)</button></div></div>';
+    }).join("");
+  }
+  return html;
 }
 function viewDebts(){
   const seg='<div class="seg" style="margin-bottom:16px">'+
@@ -827,6 +959,11 @@ function viewReports(){
   const debtRows=S.debts.map(d=>"<tr><td>"+esc(d.person)+"</td><td>"+
     (d.kind==="receivable"?"مستحق لي":"مستحق عليّ")+"</td><td>"+
     money(debtRemaining(S,d),d.currency)+"</td><td>"+esc(d.dueDate||"—")+"</td></tr>").join("");
+  const flexRows=S.assets.filter(a=>isFlexibleAsset(a)).map(a=>{
+    const paid=assetPaid(S,a),pct=a.purchasePriceMinor?Math.round(paid/a.purchasePriceMinor*100):100;
+    return "<tr><td>"+esc(a.name)+"</td><td>"+money(assetLiability(S,a),a.currency)+
+      "</td><td>"+money(paid,a.currency)+"</td><td>"+pct+"%</td><td>"+
+      esc(a.flexibleTargetDate||"—")+"</td></tr>"}).join("");
   const instRows=r.upcoming.map(x=>"<tr><td>"+esc(x.asset?x.asset.name:"")+"</td><td>"+
     esc(x.inst.dueDate)+"</td><td>"+money(x.rem,x.asset?x.asset.currency:"")+"</td></tr>").join("");
   const table=(title,head,rows)=>'<div class="card" style="margin-bottom:16px"><h3>'+title+"</h3>"+
@@ -846,7 +983,8 @@ function viewReports(){
     table("الحسابات",["الحساب","النوع","الرصيد"],accRows)+
     table("الأصول والالتزامات المرتبطة",["الأصل","النوع","القيمة الحالية","المتبقي عليه"],assetRows)+
     table("الديون والمستحقات",["الشخص","النوع","المتبقي","الاستحقاق"],debtRows)+
-    table("أقساط قادمة (90 يوماً)",["الأصل","الاستحقاق","المبلغ"],instRows);
+    table("دفعات مرنة — بدون جدول",["الأصل","المتبقي","المدفوع","نسبة السداد","هدف الإنهاء (غير ملزم)"],flexRows)+
+    table("أقساط ثابتة قادمة (90 يوماً)",["الأصل","الاستحقاق","المبلغ"],instRows);
 }
 function viewSettings(){
   const secure=!!(window.crypto&&crypto.subtle);
@@ -1026,8 +1164,9 @@ function dlgTransfer(tx){
   });
 }
 function dlgAsset(asset){
+  const isCredit=asset&&asset.method==="installments";
   openModal(asset?"تعديل أصل":"أصل / عقار جديد",[
-    {name:"name",label:"الاسم",required:true,value:asset?asset.name:"",placeholder:"مثال: شقة التجمع"},
+    {name:"name",label:"الاسم",required:true,value:asset?asset.name:"",placeholder:"مثال: شقة حدايق الاهرام"},
     {name:"type",label:"النوع",type:"select",value:asset?asset.type:"property",
       options:Object.keys(ASSET_TYPES).map(k=>({value:k,label:ASSET_TYPES[k]}))},
     {name:"currency",label:"العملة",type:"select",value:asset?asset.currency:base(),options:currencyOptions()},
@@ -1037,35 +1176,79 @@ function dlgAsset(asset){
       value:asset?toMajor(asset.currentValueMinor):"",hint:"اتركها فارغة = قيمة الشراء"},
     {name:"purchaseDate",label:"تاريخ الشراء",type:"date",value:asset?asset.purchaseDate:todayISO()},
     {name:"seller",label:"البائع",value:asset?asset.seller:""},
-    ...(asset?[]:[
+    ...(isCredit?[
+      {name:"paymentType",label:"نوع السداد",type:"select",
+        value:isFlexibleAsset(asset)?"flexible":"fixed",options:[
+          {value:"fixed",label:"أقساط ثابتة بجدول"},
+          {value:"flexible",label:"دفعات مرنة بدون جدول (حسب المتوفر)"}],
+        hint:"التحويل للمرن يلغي جدول الأقساط ويحتفظ بالمدفوع والمتبقي كما هما"},
+      {name:"flexibleTargetDate",label:"هدف إنهاء السداد (اختياري، غير ملزم)",type:"date",
+        value:asset.flexibleTargetDate||"",hint:"للدفعات المرنة فقط — لا يولّد استحقاقاً أو تنبيه تأخير"},
+      {name:"flexibleMonthly",label:"متوقع شهرياً تقريباً (اختياري، غير ملزم)",type:"number",
+        step:"0.01",min:"0",value:asset.flexibleMonthlyMinor?toMajor(asset.flexibleMonthlyMinor):"",
+        hint:"للتخطيط فقط — ادفع ما يتوفر معك، بأي مبلغ وأي وقت"},
+      {name:"installmentCount",label:"عدد الأقساط (عند التحويل لثابت فقط)",type:"number",min:"0",value:12},
+      {name:"firstDue",label:"أول قسط يستحق (عند التحويل لثابت فقط)",type:"date",value:addMonthsISO(todayISO(),1)},
+      {name:"stepMonths",label:"كل كم شهر؟ (عند التحويل لثابت فقط)",type:"number",min:"1",value:1}
+    ]:asset?[]:[
       {name:"method",label:"طريقة الشراء",type:"select",value:"cash",options:[
         {value:"cash",label:"نقداً من حساب"},
-        {value:"installments",label:"بالتقسيط (مقدم + أقساط)"},
+        {value:"installments",label:"أقساط ثابتة بجدول (مقدم + أقساط)"},
+        {value:"flexible",label:"دفعات مرنة بدون جدول (حسب المتوفر)"},
         {value:"owned",label:"مملوك مسبقاً (دون حركة حساب)"}]},
       {name:"accountId",label:"حساب الدفع/المقدم",type:"select",placeholder:"بدون حساب",
         options:accountOptions()},
-      {name:"downPayment",label:"الدفعة المقدمة (للتقسيط)",type:"number",step:"0.01",min:"0",value:0},
-      {name:"installmentCount",label:"عدد الأقساط",type:"number",min:"0",value:12},
-      {name:"firstDue",label:"أول قسط يستحق",type:"date",value:addMonthsISO(todayISO(),1)},
-      {name:"stepMonths",label:"كل كم شهر؟",type:"number",min:"1",value:1}
+      {name:"downPayment",label:"الدفعة المقدمة (للأقساط/الدفعات المرنة)",type:"number",step:"0.01",min:"0",value:0},
+      {name:"installmentCount",label:"عدد الأقساط (للثابت فقط)",type:"number",min:"0",value:12},
+      {name:"firstDue",label:"أول قسط يستحق (للثابت فقط)",type:"date",value:addMonthsISO(todayISO(),1)},
+      {name:"stepMonths",label:"كل كم شهر؟ (للثابت فقط)",type:"number",min:"1",value:1},
+      {name:"flexibleTargetDate",label:"هدف إنهاء السداد (للمرن، اختياري غير ملزم)",type:"date",value:""},
+      {name:"flexibleMonthly",label:"متوقع شهرياً تقريباً (للمرن، اختياري غير ملزم)",type:"number",
+        step:"0.01",min:"0",value:"",hint:"للتخطيط فقط — لا جدول ولا مواعيد استحقاق"}
     ]),
     {name:"notes",label:"ملاحظات",type:"textarea",value:asset?asset.notes:""}
   ],data=>{
     const price=Math.abs(toMinor(data.price));
     const current=data.currentValue===""?price:Math.abs(toMinor(data.currentValue));
     if(asset){
+      const oldPrice=asset.purchasePriceMinor||0;
+      const wasFlexible=isFlexibleAsset(asset);
       Object.assign(asset,{name:data.name.trim(),type:data.type,currency:data.currency,
         purchasePriceMinor:price,currentValueMinor:current,purchaseDate:data.purchaseDate,
         seller:data.seller,notes:data.notes});
-      toast("تم حفظ الأصل");return;
+      if(isCredit&&data.paymentType==="flexible"&&!wasFlexible){
+        convertAssetToFlexible(S,asset,data.flexibleTargetDate||"",
+          Math.abs(toMinor(data.flexibleMonthly||0)));
+        toast("تم التحويل إلى دفعات مرنة — المتبقي محفوظ كما هو، دون جدول أو استحقاقات");
+      }else if(isCredit&&data.paymentType==="fixed"&&wasFlexible){
+        if(assetLiability(S,asset)>0&&!(Number(data.installmentCount)>0))
+          throw new Error("حدّد عدد أقساط أكبر من صفر للتحويل إلى أقساط ثابتة");
+        convertAssetToFixed(S,asset,Number(data.installmentCount)||0,
+          data.firstDue||addMonthsISO(todayISO(),1),Number(data.stepMonths)||1);
+        toast("تم التحويل إلى أقساط ثابتة بجدول للمتبقي");
+      }else if(wasFlexible){
+        asset.flexibleTargetDate=data.flexibleTargetDate||"";
+        asset.flexibleMonthlyMinor=Math.abs(toMinor(data.flexibleMonthly||0));
+        if(price!==oldPrice&&asset.flexibleObligationMinor!=null)
+          asset.flexibleObligationMinor=Math.max(assetPrincipalPaid(S,asset),
+            asset.flexibleObligationMinor+(price-oldPrice));
+        toast("تم حفظ الأصل");
+      }else toast("تم حفظ الأصل");
+      return;
     }
-    if(data.method==="installments"&&price-Math.min(price,Math.abs(toMinor(data.downPayment)))>0
-        &&!(Number(data.installmentCount)>0))
-      throw new Error("حدّد عدد أقساط أكبر من صفر");
+    const flexible=data.method==="flexible";
+    const credit=data.method==="installments"||flexible;
+    const down=credit?Math.min(price,Math.abs(toMinor(data.downPayment))):0;
+    if(data.method==="installments"&&price-down>0&&!(Number(data.installmentCount)>0))
+      throw new Error("حدّد عدد أقساط أكبر من صفر، أو اختر الدفعات المرنة");
     const a={id:uid(),name:data.name.trim(),type:data.type,currency:data.currency,
       purchasePriceMinor:price,currentValueMinor:current,purchaseDate:data.purchaseDate,
-      seller:data.seller,notes:data.notes,method:data.method,
+      seller:data.seller,notes:data.notes,method:credit?"installments":data.method,
+      paymentType:credit?(flexible?"flexible":"fixed"):null,
+      flexibleTargetDate:flexible?(data.flexibleTargetDate||""):"",
+      flexibleMonthlyMinor:flexible?Math.abs(toMinor(data.flexibleMonthly||0)):0,
       valuations:[{date:data.purchaseDate||todayISO(),valueMinor:current,note:"قيمة ابتدائية"}]};
+    if(flexible)a.flexibleObligationMinor=Math.max(0,price-down);
     S.assets.push(a);
     const acc=data.accountId?accById(data.accountId):null;
     if(data.method==="cash"&&acc){
@@ -1073,18 +1256,20 @@ function dlgAsset(asset){
         amountMinor:price,currency:a.currency,accountId:acc.id,assetId:a.id,
         description:"شراء "+a.name,notes:"",createdAt:Date.now()});
     }
-    if(data.method==="installments"){
-      const down=Math.min(price,Math.abs(toMinor(data.downPayment)));
+    if(credit){
       if(down>0&&acc)S.transactions.push({id:uid(),type:"asset_purchase",
         date:data.purchaseDate||todayISO(),amountMinor:down,currency:a.currency,
         accountId:acc.id,assetId:a.id,description:"مقدم "+a.name,notes:"",createdAt:Date.now()});
       else if(down>0&&!acc)toast("تنبيه: المقدم سُجل دون حساب — اختر حساباً لخصمه من السيولة",true);
-      const schedule=buildSchedule(price-down,Number(data.installmentCount)||0,
-        data.firstDue||addMonthsISO(todayISO(),1),Number(data.stepMonths)||1);
-      for(const row of schedule)S.installments.push({id:uid(),assetId:a.id,
-        dueDate:row.dueDate,amountMinor:row.amountMinor});
+      if(!flexible){
+        const schedule=buildSchedule(price-down,Number(data.installmentCount)||0,
+          data.firstDue||addMonthsISO(todayISO(),1),Number(data.stepMonths)||1);
+        for(const row of schedule)S.installments.push({id:uid(),assetId:a.id,
+          dueDate:row.dueDate,amountMinor:row.amountMinor});
+      }
     }
-    toast("تمت إضافة الأصل"+(data.method==="installments"?" وجدول أقساطه":""));
+    toast(flexible?"تمت إضافة الأصل بدفعات مرنة — ادفع ما يتوفر معك وقتما يتوفر"
+      :"تمت إضافة الأصل"+(credit?" وجدول أقساطه":""));
   });
 }
 function dlgPayInstallment(inst){
@@ -1105,6 +1290,72 @@ function dlgPayInstallment(inst){
       assetId:asset.id,installmentId:inst.id,description:"قسط "+asset.name,notes:"",createdAt:Date.now()});
     toast("تم سداد القسط وتخفيض الالتزام");
   });
+}
+function dlgFlexiblePayment(asset,tx){
+  if(!asset)return;
+  if(!needAccounts())return;
+  const limit=flexiblePaymentLimit(S,asset,tx?tx.id:null);
+  const rem=assetLiability(S,asset);
+  openModal((tx?"تعديل دفعة مرنة — ":"تسجيل دفعة — ")+asset.name,[
+    {name:"amount",label:"مبلغ الدفعة (أي مبلغ يتوفر معك)",type:"number",step:"0.01",min:"0",
+      required:true,value:tx?toMajor(tx.amountMinor):"",
+      hint:"المتبقي الآن: "+fmtMoney(rem,asset.currency)+" — لا جدول ولا مبلغ ثابت مطلوب"},
+    {name:"fee",label:"رسوم إضافية (تُحتسب مصروفاً)",type:"number",step:"0.01",min:"0",
+      value:tx?toMajor(tx.feeMinor||0):0},
+    {name:"accountId",label:"من حساب",type:"select",required:true,
+      value:tx?tx.accountId:"",options:accountOptions(asset.currency)},
+    {name:"date",label:"تاريخ الدفعة",type:"date",required:true,value:tx?tx.date:todayISO()},
+    {name:"notes",label:"ملاحظة (اختياري)",value:tx?tx.notes||"":""}
+  ],data=>{
+    const amount=Math.abs(toMinor(data.amount));
+    if(!(amount>0))throw new Error("أدخل مبلغاً أكبر من صفر");
+    if(amount>limit)throw new Error("المبلغ أكبر من المتبقي ("+fmtMoney(limit,asset.currency)+
+      ") — قلّله حتى لا تدفع أكثر من المستحق");
+    const payload={type:"installment_payment",flexible:true,date:data.date,amountMinor:amount,
+      feeMinor:Math.abs(toMinor(data.fee)),currency:asset.currency,accountId:data.accountId,
+      assetId:asset.id,description:"دفعة مرنة — "+asset.name,notes:data.notes||""};
+    if(tx){Object.assign(tx,payload);delete tx.installmentId}
+    else S.transactions.push(Object.assign({id:uid(),createdAt:Date.now()},payload));
+    toast("تم تسجيل الدفعة وتخفيض المتبقي — أصل الدفعة ليس مصروفاً");
+  },tx?"حفظ التعديل":"تسجيل الدفعة");
+}
+function dlgConvertFlexible(asset){
+  if(!asset)return;
+  const rem=assetLiability(S,asset),paid=assetPrincipalPaid(S,asset);
+  openModal("تحويل إلى دفعات مرنة — "+asset.name,[
+    {name:"flexibleTargetDate",label:"هدف إنهاء السداد (اختياري، غير ملزم)",type:"date",value:""},
+    {name:"flexibleMonthly",label:"متوقع شهرياً تقريباً (اختياري، غير ملزم)",type:"number",
+      step:"0.01",min:"0",value:"",hint:"للتخطيط فقط — لن يُعامل كقسط مستحق أبداً"},
+    {name:"notes",label:"ملاحظة تذكير (اختياري)",type:"textarea",value:"",
+      hint:"مثال: أراجع قسم الديون والمستحقات حتى لا يتكرر نفس الالتزام"},
+    {name:"checkedDebts",label:"راجعت «الديون والمستحقات»: نفس الالتزام غير مكرر هناك، أو سأحتفظ بسجل واحد فقط حتى لا يُحتسب مرتين في صافي الثروة",
+      type:"checkbox",value:false}
+  ],data=>{
+    if(!data.checkedDebts)
+      throw new Error("قبل التحويل، راجع قسم «الديون والمستحقات» وعلّم على التأكيد — إن كان نفس الالتزام مسجلاً هناك أيضاً فاحتفظ بسجل واحد فقط (الموصى به هذا السجل المرتبط بالأصل) وإلا احتُسب مرتين. لن يُحذف أي شيء تلقائياً");
+    convertAssetToFlexible(S,asset,data.flexibleTargetDate||"",
+      Math.abs(toMinor(data.flexibleMonthly||0)));
+    if(data.notes&&data.notes.trim())
+      asset.notes=((asset.notes||"")+"\n"+data.notes.trim()).trim();
+    toast("تم التحويل إلى دفعات مرنة: حُذف جدول الأقساط، وبقي المدفوع "+
+      fmtMoney(paid,asset.currency)+" والمتبقي "+fmtMoney(rem,asset.currency)+" كما هما");
+  },"تحويل إلى دفعات مرنة");
+}
+function dlgConvertFixed(asset){
+  if(!asset)return;
+  const rem=assetLiability(S,asset);
+  openModal("تحويل إلى أقساط ثابتة — "+asset.name,[
+    {name:"installmentCount",label:"عدد الأقساط للمتبقي ("+fmtMoney(rem,asset.currency)+")",
+      type:"number",min:"1",required:true,value:12},
+    {name:"firstDue",label:"أول قسط يستحق",type:"date",required:true,value:addMonthsISO(todayISO(),1)},
+    {name:"stepMonths",label:"كل كم شهر؟",type:"number",min:"1",value:1}
+  ],data=>{
+    if(rem>0&&!(Number(data.installmentCount)>0))
+      throw new Error("حدّد عدد أقساط أكبر من صفر");
+    convertAssetToFixed(S,asset,Number(data.installmentCount)||0,
+      data.firstDue||addMonthsISO(todayISO(),1),Number(data.stepMonths)||1);
+    toast("تم إنشاء جدول أقساط ثابتة للمتبقي");
+  },"تحويل إلى أقساط ثابتة");
 }
 function dlgDebt(kind,debt){
   openModal(debt?"تعديل دين":kind==="receivable"?"دين مستحق لي":"دين مستحق عليّ",[
@@ -1266,6 +1517,9 @@ function exportReportCSV(){
   for(const a of S.accounts)push("account",a.name,accountBalance(S,a.id),a.currency);
   for(const a of S.assets){push("asset_value",a.name,a.currentValueMinor,a.currency);
     push("asset_liability",a.name,assetLiability(S,a),a.currency)}
+  for(const a of S.assets)if(isFlexibleAsset(a)){
+    push("flexible_remaining",a.name,assetLiability(S,a),a.currency);
+    push("flexible_paid",a.name,assetPaid(S,a),a.currency)}
   for(const d of S.debts)push(d.kind==="receivable"?"receivable":"payable",d.person,debtRemaining(S,d),d.currency);
   download("mizan-report-"+todayISO()+".csv","﻿"+lines.join("\n"),"text/csv;charset=utf-8");
   toast("تم تصدير التقرير CSV");
@@ -1330,7 +1584,7 @@ async function importTxCSV(file){
   toast("استيراد CSV: أُضيفت "+added+" عملية، وتُخطي "+skipped+" (مكررة أو غير صالحة)");
 }
 function exportBackup(){
-  const payload={app:"MIZAN",kind:"full-backup",version:1,exportedAt:new Date().toISOString(),state:S};
+  const payload={app:"MIZAN",kind:"full-backup",version:2,exportedAt:new Date().toISOString(),state:S};
   download("mizan-backup-"+todayISO()+".json",JSON.stringify(payload,null,2),"application/json");
   toast("تم تصدير النسخة الاحتياطية الكاملة");
 }
@@ -1343,11 +1597,11 @@ function validateBackup(obj){
 }
 async function importBackup(file,replace){
   const obj=JSON.parse(await file.text());
-  const st=validateBackup(obj);
+  const st=migrateState(validateBackup(obj));
   if(replace){
     if(!window.confirm("استعادة كاملة: سيُستبدل كل الحالي بمحتوى النسخة. متابعة؟"))return;
     const pinHash=S.settings.pinHash,pinSalt=S.settings.pinSalt;
-    S=Object.assign(defaultState(),st);
+    S=migrateState(Object.assign(defaultState(),st));
     if(!S.settings)S.settings=defaultState().settings;
     /* keep this device's PIN unless backup has none of its own set here */
     if(pinHash){S.settings.pinHash=pinHash;S.settings.pinSalt=pinSalt}
@@ -1363,6 +1617,7 @@ async function importBackup(file,replace){
       S[k].push(item);existing.add(keyOf(item));added++;
     }
   }
+  migrateState(S);
   await save();render();
   toast("دمج النسخة: أُضيف "+added+" سجلاً، وتُخطي "+skipped+" مكرراً");
 }
@@ -1461,7 +1716,7 @@ async function handleAction(act,id,btn){
     case "del-recurring":return remove("recurring",r=>r.id===id,"حذف العملية المتكررة؟");
     case "add-asset":return dlgAsset();
     case "edit-asset":return dlgAsset(assetById(id));
-    case "del-asset":return confirmDo("حذف الأصل وجدول أقساطه وحركاته المرتبطة؟",async()=>{
+    case "del-asset":return confirmDo("حذف الأصل وجدول أقساطه/دفعاته المرنة وحركاته المرتبطة؟",async()=>{
       S.assets=S.assets.filter(a=>a.id!==id);
       S.installments=S.installments.filter(i=>i.assetId!==id);
       S.transactions=S.transactions.filter(t=>t.assetId!==id);
@@ -1477,6 +1732,13 @@ async function handleAction(act,id,btn){
         a.valuations.push({date:data.date,valueMinor:a.currentValueMinor,note:"تحديث قيمة"});
         toast("تم تحديث القيمة")})}
     case "pay-installment":return dlgPayInstallment(S.installments.find(i=>i.id===id));
+    case "pay-flexible":return dlgFlexiblePayment(assetById(id));
+    case "edit-flexible-payment":{const t=S.transactions.find(x=>x.id===id);
+      return dlgFlexiblePayment(assetById(t.assetId),t)}
+    case "del-flexible-payment":return remove("transactions",t=>t.id===id,
+      "حذف هذه الدفعة المرنة؟ سيعود مبلغها إلى المتبقي ويعود لحسابك تلقائياً.");
+    case "convert-flexible":return dlgConvertFlexible(assetById(id));
+    case "convert-fixed":return dlgConvertFixed(assetById(id));
     case "add-debt":return dlgDebt(btn.dataset.kind||"receivable");
     case "edit-debt":{const d=debtById(id);return dlgDebt(d.kind,d)}
     case "del-debt":return confirmDo("حذف الدين وحركاته المرتبطة؟",async()=>{
