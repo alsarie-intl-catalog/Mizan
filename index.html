@@ -316,6 +316,97 @@ function flexibleObligation(state,asset){
   return Math.max(0,(asset.purchasePriceMinor||0)-assetDownPaid(state,asset));
 }
 function assetOpeningPaid(asset){return Math.max(0,(asset&&asset.openingPaidMinor)||0)}
+/* Detailed breakdown of the amount paid before using the app.
+   asset.openingPayments[] = [{id,date(optional ISO or ""),amountMinor,note}]
+   Documentation ONLY: no transaction, no account effect, and no liability
+   effect beyond openingPaidMinor itself. */
+function openingPaymentsList(asset){
+  const list=(asset&&Array.isArray(asset.openingPayments))?asset.openingPayments:[];
+  return list.filter(e=>e&&typeof e==="object")
+    .map(e=>({id:e.id||"",date:/^\d{4}-\d{2}-\d{2}$/.test(e.date||"")?e.date:"",
+      amountMinor:Math.max(0,Math.round(Number(e.amountMinor)||0)),
+      note:String(e.note||"")}))
+    .sort((x,y)=>{ /* dated first by date; dateless after, in entry order (stable sort) */
+      if(x.date&&y.date)return x.date<y.date?-1:x.date>y.date?1:0;
+      if(x.date)return -1; if(y.date)return 1; return 0;});
+}
+function openingPaymentsSum(asset){
+  return openingPaymentsList(asset).reduce((sum,e)=>sum+e.amountMinor,0);
+}
+/* Parse pasted historical payments, one per line. Date is OPTIONAL.
+   Accepted: "2025-01-15 150000" | "15/01/2025 - 150,000 ملاحظة" |
+             "150000" | "١٥٠٬٠٠٠ دفعة" (Arabic-Indic digits, commas).
+   Returns {entries:[{date,amountMinor,note}],errors:[{line,reason}]} —
+   unparseable lines are reported, never silently dropped. */
+function parseHistoricalPayments(text){
+  const entries=[],errors=[];
+  const toLatin=str=>String(str)
+    .replace(/[\u0660-\u0669]/g,d=>String(d.charCodeAt(0)-0x660))
+    .replace(/[\u06F0-\u06F9]/g,d=>String(d.charCodeAt(0)-0x6F0));
+  const validDate=(y,m,d)=>{
+    if(y<1900||y>2100||m<1||m>12||d<1)return false;
+    return d<=new Date(y,m,0).getDate();
+  };
+  const iso=(y,m,d)=>y+"-"+String(m).padStart(2,"0")+"-"+String(d).padStart(2,"0");
+  for(const rawLine of String(text||"").split(/\r?\n/)){
+    const original=rawLine.trim();
+    if(!original)continue;
+    let line=toLatin(original);
+    let date="";
+    let dm=line.match(/(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})/);
+    if(dm){
+      const y=+dm[1],m=+dm[2],d=+dm[3];
+      if(!validDate(y,m,d)){errors.push({line:original,reason:"تاريخ غير صالح"});continue}
+      date=iso(y,m,d);line=line.replace(dm[0]," ");
+    }else{
+      dm=line.match(/(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{4})/);
+      if(dm){
+        const d=+dm[1],m=+dm[2],y=+dm[3];
+        if(!validDate(y,m,d)){errors.push({line:original,reason:"تاريخ غير صالح"});continue}
+        date=iso(y,m,d);line=line.replace(dm[0]," ");
+      }
+    }
+    const am=line.match(/[+-]?\d[\d,\u066C]*(?:[.\u066B]\d+)?/);
+    if(!am){errors.push({line:original,reason:"لا يوجد مبلغ في السطر"});continue}
+    const amountMinor=toMinor(am[0]);
+    if(!(amountMinor>0)){errors.push({line:original,reason:"المبلغ يجب أن يكون أكبر من صفر"});continue}
+    let note=line.replace(am[0]," ")
+      .replace(/\b(EGP|SAR)\b/gi," ").replace(/جنيه|ريال|ج\.م/g," ")
+      .replace(/^[\s\-\u2013\u2014:|،,]+|[\s\-\u2013\u2014:|،,]+$/g,"")
+      .replace(/\s+/g," ").trim();
+    entries.push({date,amountMinor,note});
+  }
+  return {entries,errors};
+}
+/* Adopt the detailed sum as openingPaidMinor. Recomputes remaining and
+   validates it never goes negative. No account balance is touched. */
+function adoptOpeningPaymentsSum(state,asset){
+  const sum=openingPaymentsSum(asset);
+  const recorded=assetDownPaid(state,asset)+assetPrincipalPaid(state,asset);
+  const price=asset.purchasePriceMinor||0;
+  const remaining=price-sum-recorded;
+  if(remaining<0)throw new Error("مجموع التفصيل + الدفعات المسجلة أكبر من قيمة الشراء — المتبقي لا يكون سالباً");
+  if(isFlexibleAsset(asset)){
+    correctAssetObligation(state,asset,price,sum);
+  }else if(asset.method==="installments"){
+    const rows=state.installments.filter(i=>i.assetId===asset.id)
+      .sort((x,y)=>x.dueDate<y.dueDate?-1:1);
+    if(remaining>0&&!rows.length)
+      throw new Error("لا يوجد جدول أقساط لإعادة بنائه على المتبقي الجديد — حوّل الأصل أولاً أو عدّل المدفوع سابقاً من تعديل الأصل");
+    let step=1;
+    if(rows.length>1){
+      const a=rows[0].dueDate.split("-").map(Number),b=rows[1].dueDate.split("-").map(Number);
+      step=Math.max(1,(b[0]-a[0])*12+(b[1]-a[1]));
+    }
+    asset.openingPaidMinor=sum;
+    state.installments=state.installments.filter(i=>i.assetId!==asset.id);
+    for(const row of buildSchedule(remaining,rows.length,rows.length?rows[0].dueDate:todayISO(),step))
+      state.installments.push({id:uid(),assetId:asset.id,dueDate:row.dueDate,amountMinor:row.amountMinor});
+  }else{
+    asset.openingPaidMinor=sum;
+  }
+  return remaining;
+}
 function assetLiability(state,asset){
   if(!asset||asset.method!=="installments")return 0;
   if(isFlexibleAsset(asset))
@@ -406,6 +497,12 @@ function migrateState(state){
     if(asset.flexibleTargetDate==null)asset.flexibleTargetDate="";
     if(asset.flexibleMonthlyMinor==null)asset.flexibleMonthlyMinor=0;
     if(asset.openingPaidMinor==null)asset.openingPaidMinor=0;
+    if(!Array.isArray(asset.openingPayments))asset.openingPayments=[];
+    asset.openingPayments=asset.openingPayments
+      .filter(e=>e&&typeof e==="object"&&Math.round(Number(e.amountMinor)||0)>0)
+      .map(e=>({id:e.id||uid(),
+        date:/^\d{4}-\d{2}-\d{2}$/.test(e.date||"")?e.date:"",
+        amountMinor:Math.round(Number(e.amountMinor)||0),note:String(e.note||"")}));
     if(isFlexibleAsset(asset)&&asset.flexibleObligationMinor==null)
       asset.flexibleObligationMinor=Math.max(0,(asset.purchasePriceMinor||0)-assetDownPaid(state,asset));
   }
@@ -871,7 +968,10 @@ function viewAssets(){
       '<div class="hint">القيمة الحالية التقديرية</div></div>'+
       '<table><tr><td>قيمة الشراء</td><td>'+money(a.purchasePriceMinor,a.currency)+"</td></tr>"+
       "<tr><td>المدفوع</td><td>"+money(paid,a.currency)+"</td></tr>"+
-      (assetOpeningPaid(a)?"<tr><td>منه مدفوع سابقاً قبل التسجيل</td><td>"+
+      (assetOpeningPaid(a)?"<tr><td>منه مدفوع سابقاً قبل التسجيل"+
+        (openingPaymentsList(a).length?"<br><span class='muted small'>مفصّل منه "+
+          esc(fmtMoney(openingPaymentsSum(a),a.currency))+" في "+
+          openingPaymentsList(a).length+" دفعة</span>":"")+"</td><td>"+
         money(assetOpeningPaid(a),a.currency)+"</td></tr>":"")+
       (liab?"<tr><td>المتبقي (التزام)</td><td class='neg'>"+money(liab,a.currency)+"</td></tr>":"")+
       (a.seller?"<tr><td>البائع</td><td>"+esc(a.seller)+"</td></tr>":"")+
@@ -885,6 +985,9 @@ function viewAssets(){
         esc(v.date)+": "+esc(fmtMoney(v.valueMinor,a.currency))).join(" ← ")+"</p>":"")+
       '<div class="item-actions" style="margin-top:10px">'+
       '<button class="btn small" data-act="asset-report" data-id="'+a.id+'">📄 تقرير PDF / مشاركة</button>'+
+      (assetOpeningPaid(a)>0||openingPaymentsList(a).length?
+        '<button class="btn small ghost" data-act="opening-payments" data-id="'+a.id+'">🧾 تفصيل الدفعات السابقة'+
+        (openingPaymentsList(a).length?" ("+openingPaymentsList(a).length+")":"")+"</button>":"")+
       (flex&&liab>0?'<button class="btn small ghost" data-act="pay-flexible" data-id="'+a.id+'">تسجيل دفعة</button>':"")+
       (a.method==="installments"&&!flex?'<button class="btn small ghost" data-act="convert-flexible" data-id="'+a.id+'">تحويل إلى دفعات مرنة</button>':"")+
       (flex?'<button class="btn small ghost" data-act="convert-fixed" data-id="'+a.id+'">تحويل إلى أقساط ثابتة</button>':"")+
@@ -921,6 +1024,9 @@ function flexibleCard(a){
       :'<p class="muted small">لا دفعات مسجلة بعد على هذا الالتزام.</p>')+
     '<div class="item-actions" style="margin-top:12px">'+
     '<button class="btn" data-act="asset-report" data-id="'+a.id+'">📄 تقرير PDF / مشاركة</button>'+
+    (assetOpeningPaid(a)>0||openingPaymentsList(a).length?
+      '<button class="btn ghost" data-act="opening-payments" data-id="'+a.id+'">🧾 تفصيل الدفعات السابقة'+
+      (openingPaymentsList(a).length?" ("+openingPaymentsList(a).length+")":"")+"</button>":"")+
     (rem>0?'<button class="btn ghost" data-act="pay-flexible" data-id="'+a.id+'">＋ تسجيل دفعة</button>'
       :'<span class="badge">تم السداد بالكامل ✓</span>')+
     '<button class="btn ghost" data-act="convert-fixed" data-id="'+a.id+'">تحويل إلى أقساط ثابتة بجدول</button>'+
@@ -1224,7 +1330,10 @@ function assetReportData(a){
   const payments=S.transactions
     .filter(t=>t.assetId===a.id&&(t.type==="installment_payment"||t.type==="asset_purchase"))
     .sort((x,y)=>x.date<y.date?-1:x.date>y.date?1:(x.createdAt||0)-(y.createdAt||0));
-  return {paid,rem,opening,pct,monthly,estMonths,payments};
+  const openingEntries=openingPaymentsList(a);
+  const openingDetailSum=openingPaymentsSum(a);
+  return {paid,rem,opening,pct,monthly,estMonths,payments,
+    openingEntries,openingDetailSum,openingRemainder:opening-openingDetailSum};
 }
 function buildAssetReportHTML(a){
   const d=assetReportData(a),flex=isFlexibleAsset(a);
@@ -1252,10 +1361,23 @@ function buildAssetReportHTML(a){
     '<div class="report-kpi"><div class="label">نسبة السداد</div><div class="value">'+d.pct+"%</div></div></div>"+
     '<div class="progress" style="background:#eef4f0"><i style="width:'+d.pct+'%;background:#0e8a63;-webkit-print-color-adjust:exact;print-color-adjust:exact"></i></div>'+
     '<div class="report-note" style="color:#5d6f66">المدفوع = مدفوع سابقاً قبل التسجيل '+
-    esc(fmtMoney(d.opening,a.currency))+" + دفعات مسجلة في التطبيق "+
+    esc(fmtMoney(d.opening,a.currency))+
+    (d.openingEntries.length?" (مفصّل منه "+esc(fmtMoney(d.openingDetailSum,a.currency))+
+      " في "+d.openingEntries.length+" دفعة سابقة)":"")+
+    " + دفعات مسجلة في التطبيق "+
     esc(fmtMoney(d.paid-d.opening,a.currency))+".</div></section>";
   const rows=[];
-  if(d.opening>0)rows.push("<tr><td>—</td><td>"+money(d.opening,a.currency)+
+  if(d.openingEntries.length){
+    for(const e of d.openingEntries)
+      rows.push("<tr><td>"+(e.date?esc(e.date):"—")+"</td><td>"+money(e.amountMinor,a.currency)+
+        "</td><td>—</td><td>—</td><td>دفعة سابقة"+(e.note?" — "+esc(e.note):"")+"</td></tr>");
+    if(d.openingRemainder>0)
+      rows.push("<tr><td>—</td><td>"+money(d.openingRemainder,a.currency)+
+        "</td><td>—</td><td>—</td><td>مدفوع سابقاً غير مفصّل</td></tr>");
+    else if(d.openingRemainder<0)
+      rows.push("<tr><td>—</td><td>"+money(d.openingRemainder,a.currency)+
+        "</td><td>—</td><td>—</td><td>زيادة التفصيل عن المدفوع سابقاً المعتمد (تسوية)</td></tr>");
+  }else if(d.opening>0)rows.push("<tr><td>—</td><td>"+money(d.opening,a.currency)+
     "</td><td>—</td><td>—</td><td>مدفوع سابقاً قبل التسجيل في التطبيق</td></tr>");
   for(const t of d.payments){
     const acc=accById(t.accountId);
@@ -1284,6 +1406,24 @@ function buildAssetReportText(a){
   if(a.seller)lines.splice(1,0,"البائع: "+a.seller);
   if(d.monthly)lines.push("المتوقع شهرياً (غير ملزم): "+fmtMoney(d.monthly,a.currency)+
     (d.estMonths!=null?" — إنهاء المتبقي في نحو "+d.estMonths+" شهر بهذا المعدل":""));
+  if(d.openingEntries.length||d.payments.length||d.opening>0){
+    lines.push("","سجل الدفعات:");
+    if(d.openingEntries.length){
+      for(const e of d.openingEntries)
+        lines.push("• "+(e.date||"بدون تاريخ")+" — "+fmtMoney(e.amountMinor,a.currency)+
+          " — دفعة سابقة"+(e.note?" — "+e.note:""));
+      if(d.openingRemainder>0)
+        lines.push("• بدون تاريخ — "+fmtMoney(d.openingRemainder,a.currency)+" — مدفوع سابقاً غير مفصّل");
+      else if(d.openingRemainder<0)
+        lines.push("• تسوية — "+fmtMoney(d.openingRemainder,a.currency)+
+          " — زيادة التفصيل عن المدفوع سابقاً المعتمد");
+    }else if(d.opening>0)
+      lines.push("• بدون تاريخ — "+fmtMoney(d.opening,a.currency)+" — مدفوع سابقاً قبل التسجيل");
+    for(const t of d.payments)
+      lines.push("• "+t.date+" — "+fmtMoney(t.amountMinor,a.currency)+" — "+
+        (t.description||t.notes||(t.type==="asset_purchase"?"مقدم شراء":t.flexible?"دفعة مرنة":"دفعة قسط")));
+    lines.push("الإجمالي المدفوع: "+fmtMoney(d.paid,a.currency));
+  }
   return lines.join("\n");
 }
 /*REPORT_END*/
@@ -1342,6 +1482,8 @@ function fieldHTML(f){
     input='<textarea name="'+f.name+'" rows="2">'+esc(val)+"</textarea>";
   }else if(f.type==="note"){
     input='<div id="field-'+f.name+'" class="small" style="padding:8px 0;font-weight:600">'+esc(val)+"</div>";
+  }else if(f.type==="html"){
+    return '<div class="field" style="grid-column:1/-1">'+f.value+"</div>";
   }else if(f.type==="checkbox"){
     input='<input type="checkbox" name="'+f.name+'" style="width:auto" '+(val?"checked":"")+">";
   }else if(f.type==="number"){
@@ -1604,7 +1746,7 @@ function dlgAsset(asset){
       seller:data.seller,notes:data.notes,method:credit?"installments":data.method,
       paymentType:credit?(flexible?"flexible":"fixed"):null,
       flexibleTargetDate:flexible?(data.flexibleTargetDate||""):"",
-      flexibleMonthlyMinor:flexible?Math.abs(toMinor(data.flexibleMonthly||0)):0,openingPaidMinor:0,
+      flexibleMonthlyMinor:flexible?Math.abs(toMinor(data.flexibleMonthly||0)):0,openingPaidMinor:0,openingPayments:[],
       valuations:[{date:data.purchaseDate||todayISO(),valueMinor:current,note:"قيمة ابتدائية"}]};
     if(flexible)a.flexibleObligationMinor=Math.max(0,price-down);
     S.assets.push(a);
@@ -1646,6 +1788,130 @@ function dlgAsset(asset){
     if(openEl)openEl.addEventListener("input",update);
     update();
   }
+}
+
+/* ----- detailed historical (pre-registration) payments ----- */
+function dlgOpeningPayments(asset){
+  if(!asset)return;
+  if(!Array.isArray(asset.openingPayments))asset.openingPayments=[];
+  const entries=openingPaymentsList(asset);
+  const sum=openingPaymentsSum(asset),opening=assetOpeningPaid(asset);
+  const diff=opening-sum,cur=asset.currency;
+  const diffText=diff===0
+    ?(entries.length?"✓ التفصيل مطابق تماماً للمدفوع سابقاً المعتمد.":"")
+    :diff>0?"غير مفصّل بعد: "+fmtMoney(diff,cur)+" من المدفوع سابقاً."
+    :"⚠ مجموع التفصيل أكبر من المدفوع سابقاً المعتمد بـ "+fmtMoney(-diff,cur)+
+      " — عدّل الدفعات أو اعتمد مجموع التفصيل.";
+  const listHtml=entries.length?entries.map(e=>
+    '<div class="list-item"><span>'+(e.date?esc(e.date):"بدون تاريخ")+" — <b>"+
+    esc(fmtMoney(e.amountMinor,cur))+"</b>"+
+    (e.note?' <span class="muted small">'+esc(e.note)+"</span>":"")+
+    '</span><span class="item-actions">'+
+    '<button type="button" class="btn small ghost" data-op-act="edit" data-op-id="'+esc(e.id)+'">تعديل</button>'+
+    '<button type="button" class="btn small ghost" data-op-act="del" data-op-id="'+esc(e.id)+'">حذف</button>'+
+    "</span></div>").join("")
+    :'<p class="muted small">لا دفعات مفصّلة بعد — أضف كل دفعة سابقة بمبلغها، والتاريخ اختياري.</p>';
+  const html=
+    '<p class="small muted" style="margin-top:0">تفصيل توثيقي فقط للمبلغ المدفوع قبل التسجيل في التطبيق: '+
+    'لا ينشئ عمليات، ولا يغيّر أي رصيد حساب، ولا يغيّر المتبقي — إلا إن ضغطت «اعتماد مجموع التفصيل».</p>'+
+    '<table><tr><td>المدفوع سابقاً المعتمد</td><td>'+money(opening,cur)+"</td></tr>"+
+    "<tr><td>مجموع التفصيل ("+entries.length+" دفعة)</td><td>"+money(sum,cur)+"</td></tr>"+
+    (diff!==0?"<tr><td>الفرق</td><td>"+money(diff,cur)+"</td></tr>":"")+"</table>"+
+    (diffText?'<p class="small" style="font-weight:600">'+esc(diffText)+"</p>":"")+
+    (entries.length&&sum!==opening?
+      '<div class="toolbar"><button type="button" class="btn small" data-op-act="adopt">'+
+      "اعتماد مجموع التفصيل كمدفوع سابقاً ("+esc(fmtMoney(sum,cur))+")</button></div>":"")+
+    '<h4 style="margin:14px 0 6px">الدفعات السابقة المفصّلة</h4>'+listHtml+
+    '<h4 style="margin:16px 0 6px">إضافة دفعة سابقة</h4>'+
+    '<div style="display:grid;gap:8px">'+
+    '<label class="field"><span>المبلغ ('+esc(cur)+')</span>'+
+    '<input type="text" inputmode="decimal" dir="ltr" autocomplete="off" id="opAmount" placeholder="150000"></label>'+
+    '<label class="field"><span>التاريخ (اختياري)</span>'+
+    '<input type="date" id="opDate"></label>'+
+    '<label class="field"><span>ملاحظة (اختياري)</span>'+
+    '<input type="text" id="opNote" placeholder="مثال: دفعة تعاقد"></label>'+
+    '<button type="button" class="btn" data-op-act="add">＋ إضافة الدفعة</button></div>'+
+    '<h4 style="margin:16px 0 6px">إضافة جماعية باللصق</h4>'+
+    '<p class="small muted" style="margin-top:0">سطر لكل دفعة. التاريخ اختياري، ويقبل الأرقام العربية والفواصل. أمثلة:<br>'+
+    '<span class="num">1190000</span><br><span class="num">2025-01-15 150000</span><br>'+
+    '<span class="num">15/01/2025 - 150,000 دفعة تعاقد</span></p>'+
+    '<textarea id="opBulk" rows="6" style="width:100%" placeholder="الصق الدفعات هنا، سطراً لكل دفعة"></textarea>'+
+    '<div class="toolbar" style="margin-top:8px">'+
+    '<button type="button" class="btn ghost" data-op-act="bulk-preview">معاينة قبل الإضافة</button></div>'+
+    '<div id="opBulkResult"></div>';
+  openModal("تفصيل الدفعات السابقة — "+asset.name,
+    [{name:"body",type:"html",value:html}],()=>{}, "إغلاق");
+  document.querySelectorAll("#opAmount,#opDate,#opNote").forEach(el=>{
+    el.addEventListener("keydown",ev=>{if(ev.key==="Enter")ev.preventDefault()})});
+  const refresh=async msg=>{await save();render();dlgOpeningPayments(asset);if(msg)toast(msg)};
+  let pendingBulk=null;
+  document.querySelectorAll("[data-op-act]").forEach(btn=>{
+    btn.onclick=async()=>{
+      const act=btn.dataset.opAct,entryId=btn.dataset.opId;
+      try{
+        if(act==="add"){
+          const amount=Math.abs(toMinor(document.querySelector("#opAmount").value));
+          if(!(amount>0)){toast("أدخل مبلغاً أكبر من صفر",true);return}
+          asset.openingPayments.push({id:uid(),
+            date:document.querySelector("#opDate").value||"",
+            amountMinor:amount,
+            note:document.querySelector("#opNote").value.trim()});
+          await refresh("أُضيفت الدفعة السابقة — دون أي تغيير في الحسابات أو المتبقي");
+        }else if(act==="del"){
+          if(!window.confirm("حذف هذه الدفعة المفصّلة؟ لن يتغير المدفوع سابقاً المعتمد ولا المتبقي."))return;
+          asset.openingPayments=asset.openingPayments.filter(e=>e.id!==entryId);
+          await refresh("حُذفت الدفعة المفصّلة");
+        }else if(act==="edit"){
+          const e=asset.openingPayments.find(x=>x.id===entryId);if(!e)return;
+          openModal("تعديل دفعة سابقة",[
+            {name:"amount",label:"المبلغ ("+cur+")",type:"number",step:"0.01",min:"0",
+              required:true,value:toMajor(e.amountMinor)},
+            {name:"date",label:"التاريخ (اختياري — اتركه فارغاً إن لم تعرفه)",type:"date",value:e.date||""},
+            {name:"note",label:"ملاحظة (اختياري)",value:e.note||""}
+          ],data=>{
+            const amount=Math.abs(toMinor(data.amount));
+            if(!(amount>0))throw new Error("أدخل مبلغاً أكبر من صفر");
+            e.amountMinor=amount;e.date=data.date||"";e.note=(data.note||"").trim();
+            toast("تم تعديل الدفعة السابقة");
+            setTimeout(()=>dlgOpeningPayments(asset),0);
+          });
+        }else if(act==="adopt"){
+          const recorded=assetDownPaid(S,asset)+assetPrincipalPaid(S,asset);
+          const newRem=(asset.purchasePriceMinor||0)-sum-recorded;
+          if(!window.confirm("اعتماد مجموع التفصيل "+fmtMoney(sum,cur)+
+            " كمدفوع سابقاً بدل "+fmtMoney(opening,cur)+"؟\nسيصبح المتبقي "+
+            fmtMoney(newRem,cur)+". لن يتغير أي رصيد حساب."))return;
+          const rem=adoptOpeningPaymentsSum(S,asset);
+          await refresh("اعتُمد مجموع التفصيل — المتبقي الآن "+fmtMoney(rem,cur));
+        }else if(act==="bulk-preview"){
+          const parsed=parseHistoricalPayments(document.querySelector("#opBulk").value);
+          pendingBulk=parsed.entries;
+          const total=parsed.entries.reduce((x,e)=>x+e.amountMinor,0);
+          const box=document.querySelector("#opBulkResult");
+          box.innerHTML=
+            '<p class="small" style="font-weight:600">المعاينة: '+parsed.entries.length+
+            " دفعة صالحة بمجموع "+esc(fmtMoney(total,cur))+
+            (parsed.errors.length?" — و"+parsed.errors.length+" سطر غير صالح لن يُضاف":"")+".</p>"+
+            (parsed.entries.length?'<div class="small">'+parsed.entries.map(e=>
+              "• "+(e.date||"بدون تاريخ")+" — "+esc(fmtMoney(e.amountMinor,cur))+
+              (e.note?" — "+esc(e.note):"")).join("<br>")+"</div>":"")+
+            (parsed.errors.length?'<p class="small" style="color:var(--red)">أسطر غير صالحة (لن تُضاف، صحّحها وأعد اللصق إن أردت):<br>'+
+              parsed.errors.map(x=>"• "+esc(x.line)+" — "+esc(x.reason)).join("<br>")+"</p>":"")+
+            (parsed.entries.length?
+              '<div class="toolbar" style="margin-top:8px"><button type="button" class="btn" data-op-act="bulk-confirm">'+
+              "تأكيد إضافة "+parsed.entries.length+" دفعة</button></div>":"");
+          const confirmBtn=box.querySelector('[data-op-act="bulk-confirm"]');
+          if(confirmBtn)confirmBtn.onclick=async()=>{
+            if(!pendingBulk||!pendingBulk.length)return;
+            for(const e of pendingBulk)
+              asset.openingPayments.push({id:uid(),date:e.date,amountMinor:e.amountMinor,note:e.note});
+            const n=pendingBulk.length;pendingBulk=null;
+            await refresh("أُضيفت "+n+" دفعة سابقة مفصّلة — دون أي تغيير في الحسابات أو المتبقي");
+          };
+        }
+      }catch(err){toast(err.message||String(err),true)}
+    };
+  });
 }
 function dlgPayInstallment(inst){
   const asset=assetById(inst.assetId);
@@ -1980,7 +2246,7 @@ async function importTxCSV(file){
   toast("استيراد CSV: أُضيفت "+added+" عملية، وتُخطي "+skipped+" (مكررة أو غير صالحة)");
 }
 function exportBackup(){
-  const payload={app:"MIZAN",kind:"full-backup",version:3,exportedAt:new Date().toISOString(),state:S};
+  const payload={app:"MIZAN",kind:"full-backup",version:4,exportedAt:new Date().toISOString(),state:S};
   download("mizan-backup-"+todayISO()+".json",JSON.stringify(payload,null,2),"application/json");
   toast("تم تصدير النسخة الاحتياطية الكاملة");
 }
@@ -2154,6 +2420,7 @@ async function handleAction(act,id,btn){
     case "export-report-csv":return exportReportCSV();
     case "report-pdf":return openReportPreview();
     case "asset-report":return openAssetReport(assetById(id));
+    case "opening-payments":return dlgOpeningPayments(assetById(id));
     case "print":return printReport();
     case "export-backup":return exportBackup();
     case "import-backup":return pickFile("backup-merge",".json,application/json");
