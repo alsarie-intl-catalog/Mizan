@@ -124,11 +124,39 @@ label.field>span{display:block;font-size:13.5px;font-weight:700;margin-bottom:5p
   table{font-size:13.5px}
   .hide-m{display:none}
 }
+/* ---------- shareable PDF report ---------- */
+.report-overlay{position:fixed;inset:0;z-index:70;background:var(--bg);display:none;overflow:auto}
+.report-overlay.open{display:block}
+.report-shell{max-width:920px;margin:0 auto;padding:18px 14px 60px}
+.report-actions{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
+.report-hint{flex-basis:100%;color:var(--muted);font-size:13.5px;line-height:1.8}
+.report-sheet{background:#fff;color:#14201a;border-radius:18px;box-shadow:var(--shadow);padding:34px 36px}
+.report-head{background:linear-gradient(135deg,#0a3d2c,#0e8a63);color:#fff;border-radius:14px;padding:22px 24px;margin-bottom:20px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.report-head h1{margin:0;font-size:27px}
+.report-head .meta{opacity:.92;font-size:14px;margin-top:4px}
+.report-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:8px}
+.report-kpi{border:1px solid #dce6df;border-radius:12px;padding:13px 15px;background:#f7faf8;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.report-kpi .label{color:#5d6f66;font-size:13px}
+.report-kpi .value{font-size:21px;font-weight:800;direction:ltr;text-align:right;font-variant-numeric:tabular-nums}
+.report-sheet h2{font-size:18px;margin:24px 0 10px;color:#0a3d2c;border-bottom:2px solid #e2f2ea;padding-bottom:6px}
+.report-sheet table{width:100%;border-collapse:collapse;font-size:13.5px}
+.report-sheet th,.report-sheet td{padding:8px 7px;border-bottom:1px solid #e3ece6;text-align:right;vertical-align:top;word-break:break-word}
+.report-sheet th{color:#5d6f66;font-size:12.5px;background:#f2f7f4;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.report-empty{color:#5d6f66;padding:10px 2px;font-size:14px}
+.report-note{color:#8a6d1f;font-size:13px;margin-top:8px}
+.report-foot{margin-top:28px;color:#5d6f66;font-size:12.5px;border-top:1px solid #e3ece6;padding-top:10px}
+@media(max-width:640px){.report-sheet{padding:20px 14px}.report-sheet table{font-size:12px}.report-kpi .value{font-size:18px}}
+@page{size:A4;margin:14mm}
 @media print{
-  .sidebar,.bottomnav,.fab,.topbar .actions,.toolbar,.item-actions{display:none!important}
-  .main{padding:0;max-width:none}
+  .app,.bottomnav,.fab,.overlay,.lock,.toast,#filePicker,.report-actions{display:none!important}
   body{background:#fff}
-  .card{box-shadow:none;break-inside:avoid}
+  .report-overlay{position:static;display:block!important;overflow:visible;background:#fff}
+  .report-shell{max-width:none;margin:0;padding:0}
+  .report-sheet{box-shadow:none;border-radius:0;padding:0}
+  .report-section{break-inside:avoid}
+  .report-sheet table{font-size:11.5px}
+  .report-sheet thead{display:table-header-group}
+  .report-sheet tr{break-inside:avoid}
 }
 </style>
 </head>
@@ -166,6 +194,17 @@ label.field>span{display:block;font-size:13.5px;font-weight:700;margin-bottom:5p
   <p class="small neg" id="pinErr"></p>
 </div></div>
 <div class="toast" id="toast"></div>
+<div class="report-overlay" id="reportOverlay" role="dialog" aria-modal="true" aria-label="معاينة التقرير">
+  <div class="report-shell">
+    <div class="report-actions">
+      <button class="btn" data-report-act="print">📄 حفظ أو مشاركة PDF</button>
+      <button class="btn ghost" data-report-act="share-text">مشاركة ملخص نصي</button>
+      <button class="btn ghost" data-report-act="close">إغلاق</button>
+      <div class="report-hint">لحفظ التقرير PDF أو إرساله واتساب: اضغط «حفظ أو مشاركة PDF»، ثم من نافذة الطباعة في أندرويد اختر «حفظ بصيغة PDF» لحفظه على هاتفك، أو اختر واتساب لإرساله مباشرة. أما «مشاركة ملخص نصي» فترسل ملخصاً قصيراً كنص.</div>
+    </div>
+    <div class="report-sheet" id="reportPrintArea"></div>
+  </div>
+</div>
 <input type="file" id="filePicker" style="display:none">
 <script>
 "use strict";
@@ -177,7 +216,22 @@ label.field>span{display:block;font-size:13.5px;font-weight:700;margin-bottom:5p
    ============================================================ */
 /*PURE_START*/
 function uid(){return Date.now().toString(36)+Math.random().toString(36).slice(2,10)}
-function toMinor(major){const n=Number(major);if(!isFinite(n))return 0;return Math.round(n*100)}
+/* Accept Western/Arabic-Indic digits, ٫ decimal, ٬/,/space thousands, leading +.
+   Returns clean numeric string, "" for empty, null for invalid input. */
+function normalizeNum(v){
+  if(v==null)return "";
+  if(typeof v==="number")return isFinite(v)?String(v):null;
+  const s=String(v).trim()
+    .replace(/[\u0660-\u0669]/g,d=>String(d.charCodeAt(0)-0x660))
+    .replace(/[\u06F0-\u06F9]/g,d=>String(d.charCodeAt(0)-0x6F0))
+    .replace(/\u066B/g,".")
+    .replace(/[\u066C,\s\u00A0\u2009\u202F]/g,"")
+    .replace(/\u2212/g,"-")
+    .replace(/^\+/,"");
+  if(s==="")return "";
+  return /^-?(\d+(\.\d*)?|\.\d+)$/.test(s)?s:null;
+}
+function toMinor(major){const v=normalizeNum(major);if(!v)return 0;const n=Number(v);return isFinite(n)?Math.round(n*100):0}
 function toMajor(minor){return (Number(minor)||0)/100}
 function fmtMoney(minor,currency){
   const v=toMajor(minor);
@@ -659,7 +713,8 @@ function viewDashboard(){
   const flexibleAssets=S.assets.filter(a=>isFlexibleAsset(a)&&assetLiability(S,a)>0);
   const flexibleTotal=flexibleAssets.reduce((sum,a)=>{
     const cv=convertMinor(S,assetLiability(S,a),a.currency,base());return sum+(cv||0)},0);
-  let html='<div class="grid kpis">'+
+  let html='<div class="toolbar"><button class="btn" data-act="report-pdf">📄 تقرير PDF / مشاركة</button></div>'+
+    '<div class="grid kpis">'+
     kpi("صافي الثروة",net.total,"الأصول − الالتزامات",true)+
     kpi("إجمالي الأصول",grossAssets,"حسابات + أصول + مستحقات")+
     kpi("إجمالي الالتزامات",liaT.total,"أقساط ودفعات مرنة وديون عليك")+
@@ -829,7 +884,8 @@ function viewAssets(){
       (vals.length?'<p class="small muted">سجل التقييم: '+vals.slice(0,5).map(v=>
         esc(v.date)+": "+esc(fmtMoney(v.valueMinor,a.currency))).join(" ← ")+"</p>":"")+
       '<div class="item-actions" style="margin-top:10px">'+
-      (flex&&liab>0?'<button class="btn small" data-act="pay-flexible" data-id="'+a.id+'">تسجيل دفعة</button>':"")+
+      '<button class="btn small" data-act="asset-report" data-id="'+a.id+'">📄 تقرير PDF / مشاركة</button>'+
+      (flex&&liab>0?'<button class="btn small ghost" data-act="pay-flexible" data-id="'+a.id+'">تسجيل دفعة</button>':"")+
       (a.method==="installments"&&!flex?'<button class="btn small ghost" data-act="convert-flexible" data-id="'+a.id+'">تحويل إلى دفعات مرنة</button>':"")+
       (flex?'<button class="btn small ghost" data-act="convert-fixed" data-id="'+a.id+'">تحويل إلى أقساط ثابتة</button>':"")+
       '<button class="btn small ghost" data-act="revalue-asset" data-id="'+a.id+'">تحديث القيمة</button>'+
@@ -864,7 +920,8 @@ function flexibleCard(a){
         '<button class="btn small ghost" data-act="del-flexible-payment" data-id="'+t.id+'">حذف</button></span></div>').join("")+"</div>"
       :'<p class="muted small">لا دفعات مسجلة بعد على هذا الالتزام.</p>')+
     '<div class="item-actions" style="margin-top:12px">'+
-    (rem>0?'<button class="btn" data-act="pay-flexible" data-id="'+a.id+'">＋ تسجيل دفعة</button>'
+    '<button class="btn" data-act="asset-report" data-id="'+a.id+'">📄 تقرير PDF / مشاركة</button>'+
+    (rem>0?'<button class="btn ghost" data-act="pay-flexible" data-id="'+a.id+'">＋ تسجيل دفعة</button>'
       :'<span class="badge">تم السداد بالكامل ✓</span>')+
     '<button class="btn ghost" data-act="convert-fixed" data-id="'+a.id+'">تحويل إلى أقساط ثابتة بجدول</button>'+
     '<button class="btn ghost" data-act="edit-asset" data-id="'+a.id+'">تصحيح السعر / المدفوع سابقاً</button></div></div>';
@@ -1008,9 +1065,9 @@ function viewReports(){
   const table=(title,head,rows)=>'<div class="card" style="margin-bottom:16px"><h3>'+title+"</h3>"+
     (rows?'<div style="overflow:auto"><table><tr>'+head.map(h=>"<th>"+h+"</th>").join("")+"</tr>"+rows+"</table></div>"
       :'<div class="empty">لا بيانات</div>')+"</div>";
-  return '<div class="toolbar"><button class="btn" data-act="export-report-csv">تصدير التقرير CSV</button>'+
-    '<button class="btn ghost" data-act="export-tx-csv">تصدير العمليات CSV</button>'+
-    '<button class="btn ghost" data-act="print">🖨 طباعة / حفظ PDF</button></div>'+
+  return '<div class="toolbar"><button class="btn" data-act="report-pdf">📄 تقرير PDF / مشاركة</button>'+
+    '<button class="btn ghost" data-act="export-report-csv">تصدير التقرير CSV</button>'+
+    '<button class="btn ghost" data-act="export-tx-csv">تصدير العمليات CSV</button></div>'+
     '<div class="grid kpis" style="margin-bottom:16px">'+
     kpi("صافي الثروة",r.net.total,"",true)+
     kpi("دخل "+monthLabel(r.ym),r.month.income,"")+
@@ -1025,6 +1082,212 @@ function viewReports(){
     table("دفعات مرنة — بدون جدول",["الأصل","المتبقي","المدفوع","نسبة السداد","هدف الإنهاء (غير ملزم)"],flexRows)+
     table("أقساط ثابتة قادمة (90 يوماً)",["الأصل","الاستحقاق","المبلغ"],instRows);
 }
+
+/*REPORT_START*/
+/* ---------- shareable PDF / text report (offline, no libraries) ---------- */
+function reportTotals(){
+  const net=totalInBase("net"),assetsT=totalInBase("assets"),accT=totalInBase("accounts"),
+        recT=totalInBase("receivables"),liaT=totalInBase("liabilities");
+  const ym=monthOf(todayISO());
+  return {ym,net,lia:liaT,liquidity:accT,receivables:recT,
+    grossAssets:accT.total+assetsT.total+recT.total,
+    flow:flowInBase(ym+"-01",ym+"-31"),nw:netWorthByCurrency(S)};
+}
+function reportTable(title,heads,rows){
+  return '<section class="report-section"><h2>'+esc(title)+"</h2>"+
+    (rows.length?'<table><thead><tr>'+heads.map(h=>"<th>"+esc(h)+"</th>").join("")+
+      "</tr></thead><tbody>"+rows.join("")+"</tbody></table>"
+      :'<div class="report-empty">لا توجد بيانات</div>')+"</section>";
+}
+function buildReportHTML(){
+  const t=reportTotals(),b=base();
+  const kpiR=(label,minor)=>'<div class="report-kpi"><div class="label">'+esc(label)+
+    '</div><div class="value">'+esc(fmtMoney(minor,b))+"</div></div>";
+  const unconv=t.net.unconverted.concat(t.flow.unconverted);
+  let html='<div class="report-head"><h1>MIZAN | ميزان</h1>'+
+    '<div class="meta">تقرير مالي — '+esc(todayISO())+' — عملة العرض الأساسية: '+esc(b)+"</div></div>";
+  html+='<section class="report-section"><h2>الملخص</h2><div class="report-grid">'+
+    kpiR("صافي الثروة",t.net.total)+kpiR("إجمالي الأصول",t.grossAssets)+
+    kpiR("إجمالي الالتزامات",t.lia.total)+kpiR("السيولة (حسابات)",t.liquidity.total)+
+    kpiR("مستحقات لدى الآخرين",t.receivables.total)+
+    kpiR("دخل "+monthLabel(t.ym),t.flow.income)+
+    kpiR("مصروفات "+monthLabel(t.ym),t.flow.expense)+"</div>"+
+    (unconv.length?'<div class="report-note">⚠ مبالغ غير محوَّلة لعدم وجود سعر صرف (لا تُجمع مع '+esc(b)+"): "+
+      unconv.map(u=>esc(fmtMoney(u.amountMinor,u.currency))).join("، ")+"</div>":"")+"</section>";
+  html+=reportTable("الثروة حسب العملة (دون جمع عملات غير محوَّلة)",
+    ["العملة","حسابات","أصول","مستحقات","التزامات","الصافي"],
+    Object.keys(t.nw).map(c=>"<tr><td><b>"+esc(c)+"</b></td><td>"+money(t.nw[c].accounts)+
+      "</td><td>"+money(t.nw[c].assets)+"</td><td>"+money(t.nw[c].receivables)+"</td><td>"+
+      money(t.nw[c].liabilities)+"</td><td><b>"+money(t.nw[c].net)+"</b></td></tr>"));
+  html+=reportTable("الحسابات",["الحساب","النوع","العملة","الرصيد"],
+    S.accounts.map(a=>"<tr><td>"+esc(a.name)+"</td><td>"+esc(ACCOUNT_TYPES[a.type]||a.type)+
+      "</td><td>"+esc(a.currency)+"</td><td>"+money(accountBalance(S,a.id),a.currency)+"</td></tr>"));
+  html+=reportTable("الأصول والعقارات",
+    ["الأصل","القيمة الحالية","قيمة الشراء","المدفوع","المتبقي (التزام)","نسبة السداد","طريقة السداد"],
+    S.assets.map(a=>{
+      const paid=assetPaid(S,a),rem=assetLiability(S,a);
+      const pct=a.purchasePriceMinor?Math.min(100,Math.round(paid/a.purchasePriceMinor*100)):100;
+      const method=a.method!=="installments"?"نقدي / بدون التزام"
+        :isFlexibleAsset(a)?"دفعات مرنة — حسب المتوفر":"أقساط ثابتة بجدول";
+      return "<tr><td>"+esc(a.name)+"</td><td>"+money(a.currentValueMinor,a.currency)+
+        "</td><td>"+money(a.purchasePriceMinor,a.currency)+"</td><td>"+money(paid,a.currency)+
+        "</td><td>"+money(rem,a.currency)+"</td><td>"+pct+"%</td><td>"+esc(method)+"</td></tr>"}));
+  html+=reportTable("الديون والمستحقات",["الشخص","النوع","المتبقي","الاستحقاق"],
+    S.debts.map(d=>"<tr><td>"+esc(d.person)+"</td><td>"+
+      (d.kind==="receivable"?"مستحق لي":"مستحق عليّ")+"</td><td>"+
+      money(debtRemaining(S,d),d.currency)+"</td><td>"+esc(d.dueDate||"—")+"</td></tr>"));
+  if(S.budgets.length)html+=reportTable("الميزانيات",["الميزانية","الشهر","المصروف","الحد"],
+    S.budgets.map(x=>"<tr><td>"+esc(x.categoryId?((catById(x.categoryId)||{}).name||"تصنيف"):"الإنفاق الشهري كاملاً")+
+      "</td><td>"+esc(x.month||t.ym)+"</td><td>"+money(budgetSpent(x),x.currency)+
+      "</td><td>"+money(x.amountMinor,x.currency)+"</td></tr>"));
+  if(S.goals.length)html+=reportTable("الأهداف المالية",["الهدف","المُدَّخر","المستهدف","نسبة الإنجاز"],
+    S.goals.map(g=>"<tr><td>"+esc(g.name)+"</td><td>"+money(g.savedMinor||0,g.currency)+
+      "</td><td>"+money(g.targetMinor,g.currency)+"</td><td>"+
+      (g.targetMinor?Math.round((g.savedMinor||0)/g.targetMinor*100):0)+"%</td></tr>"));
+  const recent=S.transactions.slice()
+    .sort((x,y)=>x.date<y.date?1:x.date>y.date?-1:(y.createdAt||0)-(x.createdAt||0)).slice(0,30);
+  html+=reportTable("أحدث العمليات (آخر 30)",["التاريخ","النوع","الوصف / التصنيف","الحساب","المبلغ"],
+    recent.map(tx=>{
+      const acc=accById(tx.accountId);
+      const cat=tx.categoryId?(catById(tx.categoryId)||{}).name:"";
+      const desc=tx.description||cat||TX_LABELS[tx.type]||tx.type;
+      const sign=(tx.type==="income"||tx.type==="debt_collect"||tx.type==="debt_borrow")?"+":"−";
+      return "<tr><td>"+esc(tx.date)+"</td><td>"+esc(tx.flexible?"دفعة مرنة":(TX_LABELS[tx.type]||tx.type))+
+        "</td><td>"+esc(desc)+(cat&&tx.description?' <span style="color:#5d6f66">— '+esc(cat)+"</span>":"")+
+        "</td><td>"+esc(acc?acc.name:"—")+'</td><td>'+sign+money(tx.amountMinor,tx.currency)+"</td></tr>"}));
+  html+='<div class="report-foot">أُنشئ هذا التقرير محلياً من تطبيق MIZAN | ميزان على جهازك — '+
+    esc(todayISO())+". الأرقام كما هي مسجلة في التطبيق وقت الإنشاء.</div>";
+  return html;
+}
+function buildReportText(){
+  const t=reportTotals(),b=base();
+  const lines=["MIZAN | ميزان — ملخص مالي ("+todayISO()+")",
+    "صافي الثروة: "+fmtMoney(t.net.total,b),
+    "إجمالي الأصول: "+fmtMoney(t.grossAssets,b),
+    "إجمالي الالتزامات: "+fmtMoney(t.lia.total,b),
+    "السيولة: "+fmtMoney(t.liquidity.total,b),
+    "دخل "+monthLabel(t.ym)+": "+fmtMoney(t.flow.income,b)+
+      " — مصروفاته: "+fmtMoney(t.flow.expense,b)];
+  for(const a of S.assets.filter(x=>isFlexibleAsset(x)&&assetLiability(S,x)>0)){
+    const paid=assetPaid(S,a);
+    const pct=a.purchasePriceMinor?Math.min(100,Math.round(paid/a.purchasePriceMinor*100)):100;
+    lines.push(a.name+": المتبقي "+fmtMoney(assetLiability(S,a),a.currency)+
+      " (سُدد "+pct+"% — دفعات مرنة حسب المتوفر)");
+  }
+  return lines.join("\n");
+}
+let currentReport=null;
+function openReportPreview(html,text){
+  currentReport={html:html||buildReportHTML(),text:text||buildReportText()};
+  $("#reportPrintArea").innerHTML=currentReport.html;
+  $("#reportOverlay").classList.add("open");
+  $("#reportOverlay").scrollTop=0;
+}
+function openAssetReport(asset){
+  if(!asset)return;
+  openReportPreview(buildAssetReportHTML(asset),buildAssetReportText(asset));
+}
+function closeReportPreview(){$("#reportOverlay").classList.remove("open")}
+function printReport(){
+  if(currentReport&&$("#reportOverlay").classList.contains("open"))
+    $("#reportPrintArea").innerHTML=currentReport.html;
+  else openReportPreview();
+  const oldTitle=document.title;
+  document.title="تقرير ميزان "+todayISO();
+  const restore=()=>{document.title=oldTitle;window.removeEventListener("afterprint",restore)};
+  window.addEventListener("afterprint",restore);
+  setTimeout(()=>{window.print();setTimeout(restore,1500)},60);
+}
+async function shareReportText(){
+  const text=currentReport?currentReport.text:buildReportText();
+  if(navigator.share){
+    try{await navigator.share({title:"MIZAN | ميزان — ملخص مالي",text});return}
+    catch(err){if(err&&err.name==="AbortError")return}
+  }
+  try{
+    if(navigator.clipboard&&navigator.clipboard.writeText)await navigator.clipboard.writeText(text);
+    else{
+      const ta=document.createElement("textarea");ta.value=text;
+      ta.style.position="fixed";ta.style.opacity="0";document.body.appendChild(ta);
+      ta.select();document.execCommand("copy");ta.remove();
+    }
+    toast("نُسخ الملخص النصي — الصقه في واتساب أو أي تطبيق");
+  }catch(err){toast("تعذّرت المشاركة والنسخ في هذا المتصفح",true)}
+}
+
+/* ----- single-asset report (e.g. apartment only) ----- */
+function assetReportData(a){
+  const paid=assetPaid(S,a),rem=assetLiability(S,a),opening=assetOpeningPaid(a);
+  const pct=a.purchasePriceMinor?Math.min(100,Math.round(paid/a.purchasePriceMinor*100)):100;
+  const monthly=a.flexibleMonthlyMinor||0;
+  const estMonths=(monthly>0&&rem>0)?Math.round(rem/monthly*10)/10:null;
+  const payments=S.transactions
+    .filter(t=>t.assetId===a.id&&(t.type==="installment_payment"||t.type==="asset_purchase"))
+    .sort((x,y)=>x.date<y.date?-1:x.date>y.date?1:(x.createdAt||0)-(y.createdAt||0));
+  return {paid,rem,opening,pct,monthly,estMonths,payments};
+}
+function buildAssetReportHTML(a){
+  const d=assetReportData(a),flex=isFlexibleAsset(a);
+  const method=a.method!=="installments"?"نقدي / بدون التزام"
+    :flex?"دفعات مرنة — حسب المتوفر (بدون جدول أو مواعيد استحقاق)":"أقساط ثابتة بجدول";
+  const row=(k,v)=>"<tr><td>"+esc(k)+"</td><td>"+v+"</td></tr>";
+  let html='<div class="report-head"><h1>MIZAN | ميزان</h1>'+
+    '<div class="meta">تقرير أصل — '+esc(a.name)+" — "+esc(todayISO())+"</div></div>";
+  html+='<section class="report-section"><h2>'+esc(a.name)+"</h2><table><tbody>"+
+    row("النوع",esc(ASSET_TYPES[a.type]||a.type))+
+    (a.seller?row("البائع",esc(a.seller)):"")+
+    (a.purchaseDate?row("تاريخ الشراء",esc(a.purchaseDate)):"")+
+    row("قيمة الشراء",money(a.purchasePriceMinor,a.currency))+
+    row("القيمة الحالية التقديرية",money(a.currentValueMinor,a.currency))+
+    row("طريقة السداد",esc(method))+
+    (flex&&a.flexibleTargetDate?row("هدف الإنهاء (غير ملزم)",esc(a.flexibleTargetDate)):"")+
+    (d.monthly?row("المتوقع شهرياً (غير ملزم، للتخطيط فقط)",money(d.monthly,a.currency)):"")+
+    (d.estMonths!=null?row("المدة التقديرية لإنهاء المتبقي بهذا المعدل",
+      '<span class="num">'+d.estMonths+"</span> شهر تقريباً"):"")+
+    "</tbody></table></section>";
+  const kpiR=(label,minor)=>'<div class="report-kpi"><div class="label">'+esc(label)+
+    '</div><div class="value">'+esc(fmtMoney(minor,a.currency))+"</div></div>";
+  html+='<section class="report-section"><h2>ملخص السداد</h2><div class="report-grid">'+
+    kpiR("إجمالي المدفوع",d.paid)+kpiR("المتبقي (التزام)",d.rem)+
+    '<div class="report-kpi"><div class="label">نسبة السداد</div><div class="value">'+d.pct+"%</div></div></div>"+
+    '<div class="progress" style="background:#eef4f0"><i style="width:'+d.pct+'%;background:#0e8a63;-webkit-print-color-adjust:exact;print-color-adjust:exact"></i></div>'+
+    '<div class="report-note" style="color:#5d6f66">المدفوع = مدفوع سابقاً قبل التسجيل '+
+    esc(fmtMoney(d.opening,a.currency))+" + دفعات مسجلة في التطبيق "+
+    esc(fmtMoney(d.paid-d.opening,a.currency))+".</div></section>";
+  const rows=[];
+  if(d.opening>0)rows.push("<tr><td>—</td><td>"+money(d.opening,a.currency)+
+    "</td><td>—</td><td>—</td><td>مدفوع سابقاً قبل التسجيل في التطبيق</td></tr>");
+  for(const t of d.payments){
+    const acc=accById(t.accountId);
+    rows.push("<tr><td>"+esc(t.date)+"</td><td>"+money(t.amountMinor,a.currency)+
+      "</td><td>"+esc(acc?acc.name:"—")+"</td><td>"+
+      (t.feeMinor?money(t.feeMinor,a.currency):"—")+"</td><td>"+
+      esc(t.description||t.notes||(t.type==="asset_purchase"?"مقدم شراء":t.flexible?"دفعة مرنة":"دفعة قسط"))+
+      "</td></tr>");
+  }
+  rows.push('<tr><td><b>الإجمالي المدفوع</b></td><td><b>'+money(d.paid,a.currency)+
+    "</b></td><td></td><td></td><td></td></tr>");
+  html+=reportTable("سجل الدفعات",["التاريخ","المبلغ","الحساب","رسوم","ملاحظة"],rows);
+  html+='<div class="report-foot">أُنشئ هذا التقرير محلياً من تطبيق MIZAN | ميزان على جهازك — '+
+    esc(todayISO())+". الأرقام كما هي مسجلة في التطبيق وقت الإنشاء.</div>";
+  return html;
+}
+function buildAssetReportText(a){
+  const d=assetReportData(a),flex=isFlexibleAsset(a);
+  const lines=["MIZAN | ميزان — تقرير "+a.name+" ("+todayISO()+")",
+    "قيمة الشراء: "+fmtMoney(a.purchasePriceMinor,a.currency),
+    "القيمة الحالية: "+fmtMoney(a.currentValueMinor,a.currency),
+    "إجمالي المدفوع: "+fmtMoney(d.paid,a.currency)+" ("+d.pct+"%)",
+    "المتبقي: "+fmtMoney(d.rem,a.currency),
+    "طريقة السداد: "+(a.method!=="installments"?"نقدي / بدون التزام"
+      :flex?"دفعات مرنة حسب المتوفر":"أقساط ثابتة بجدول")];
+  if(a.seller)lines.splice(1,0,"البائع: "+a.seller);
+  if(d.monthly)lines.push("المتوقع شهرياً (غير ملزم): "+fmtMoney(d.monthly,a.currency)+
+    (d.estMonths!=null?" — إنهاء المتبقي في نحو "+d.estMonths+" شهر بهذا المعدل":""));
+  return lines.join("\n");
+}
+/*REPORT_END*/
+
 function viewSettings(){
   const secure=!!(window.crypto&&crypto.subtle);
   return '<div class="grid cols2">'+
@@ -1066,7 +1329,7 @@ function viewSettings(){
 }
 
 /* ---------- generic modal form ---------- */
-let modalHandler=null;
+let modalHandler=null,modalFields=[];
 function fieldHTML(f){
   const val=f.value!=null?f.value:"";
   let input="";
@@ -1081,9 +1344,14 @@ function fieldHTML(f){
     input='<div id="field-'+f.name+'" class="small" style="padding:8px 0;font-weight:600">'+esc(val)+"</div>";
   }else if(f.type==="checkbox"){
     input='<input type="checkbox" name="'+f.name+'" style="width:auto" '+(val?"checked":"")+">";
+  }else if(f.type==="number"){
+    /* text+inputmode: native type=number rejects Arabic digits/commas/leading +
+       with «يُرجى إدخال عدد»; JS validation below enforces required/min instead */
+    input='<input type="text" inputmode="'+(f.step?"decimal":"numeric")+'" dir="ltr" autocomplete="off" '+
+      'name="'+f.name+'" value="'+esc(val)+'" '+
+      (f.placeholder?'placeholder="'+esc(f.placeholder)+'"':"")+">";
   }else{
     input='<input type="'+(f.type||"text")+'" name="'+f.name+'" value="'+esc(val)+'" '+
-      (f.step?'step="'+f.step+'" ':"")+(f.min!=null?'min="'+f.min+'" ':"")+
       (f.required?"required ":"")+(f.placeholder?'placeholder="'+esc(f.placeholder)+'"':"")+">";
   }
   return '<label class="field"><span>'+esc(f.label)+"</span>"+input+
@@ -1093,7 +1361,7 @@ function openModal(title,fields,handler,submitLabel){
   $("#modalTitle").textContent=title;
   $("#modalSubmit").textContent=submitLabel||"حفظ";
   $("#modalBody").innerHTML='<div class="form-grid">'+fields.map(fieldHTML).join("")+"</div>";
-  modalHandler=handler;
+  modalHandler=handler;modalFields=fields;
   $("#overlay").classList.add("open");
   const first=$("#modalBody input,#modalBody select,#modalBody textarea");
   if(first)first.focus();
@@ -1108,6 +1376,22 @@ $("#modalForm").addEventListener("submit",async e=>{
   for(const el of e.target.elements){
     if(!el.name)continue;
     data[el.name]=el.type==="checkbox"?el.checked:el.value;
+  }
+  for(const f of modalFields){
+    if(f.type!=="number")continue;
+    const norm=normalizeNum(data[f.name]);
+    const el=e.target.elements[f.name];
+    const bad=msg=>{toast(msg,true);if(el)el.focus()};
+    if(norm===""){
+      if(f.required){bad("حقل «"+f.label+"» مطلوب — أدخل مبلغاً");return}
+      data[f.name]="";continue;
+    }
+    if(norm===null){bad("أدخل عدداً صحيحاً في حقل «"+f.label+"»");return}
+    if(f.min!=null&&Number(norm)<Number(f.min)){
+      bad(Number(f.min)===0?"حقل «"+f.label+"» لا يقبل قيمة سالبة"
+        :"حقل «"+f.label+"» الحد الأدنى له "+f.min);return;
+    }
+    data[f.name]=norm;
   }
   try{
     const ok=await modalHandler(data);
@@ -1863,12 +2147,14 @@ async function handleAction(act,id,btn){
     case "del-goal":return remove("goals",g=>g.id===id,"حذف الهدف؟");
     case "contribute-goal":{const g=S.goals.find(x=>x.id===id);
       return openModal("إضافة لهدف: "+g.name,[
-        {name:"amount",label:"المبلغ ("+g.currency+")",type:"number",step:"0.01",required:true}
+        {name:"amount",label:"المبلغ ("+g.currency+")",type:"number",step:"0.01",min:"0",required:true}
       ],data=>{g.savedMinor=(g.savedMinor||0)+toMinor(data.amount);toast("تمت الإضافة للهدف")})}
     case "import-csv":return pickFile("csv",".csv,text/csv");
     case "export-tx-csv":return exportTxCSV();
     case "export-report-csv":return exportReportCSV();
-    case "print":return window.print();
+    case "report-pdf":return openReportPreview();
+    case "asset-report":return openAssetReport(assetById(id));
+    case "print":return printReport();
     case "export-backup":return exportBackup();
     case "import-backup":return pickFile("backup-merge",".json,application/json");
     case "restore-backup":return pickFile("backup-replace",".json,application/json");
@@ -1908,6 +2194,14 @@ async function handleAction(act,id,btn){
       S=defaultState();await save();currentView="dashboard";render();toast("تم حذف كل البيانات")});
   }
 }
+document.querySelectorAll("[data-report-act]").forEach(btn=>{
+  btn.onclick=()=>{
+    const a=btn.dataset.reportAct;
+    if(a==="print")printReport();
+    else if(a==="share-text")shareReportText();
+    else if(a==="close")closeReportPreview();
+  };
+});
 $("#quickAdd").onclick=dlgQuickAdd;
 $("#themeBtn").onclick=async()=>{
   S.settings.theme=S.settings.theme==="dark"?"light":"dark";await save();render()};
