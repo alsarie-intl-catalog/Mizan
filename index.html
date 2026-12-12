@@ -445,13 +445,6 @@ const ACCOUNT_TYPES={bank:"حساب بنكي",cash:"نقدية",wallet:"محفظ
 const ASSET_TYPES={property:"عقار/شقة",land:"أرض",car:"سيارة",investment:"استثمار",furniture:"أثاث",personal:"ممتلكات شخصية",other:"أصل آخر"};
 /* converted total of a per-currency field, with unconverted warning */
 function totalInBase(field){
-  if(flexibleAssets.length){
-    html+='<div class="card" style="margin-top:16px"><h3>دفعات مرنة — بدون جدول أو استحقاق</h3>'+
-      flexibleAssets.map(a=>'<div class="list-item"><span><b>'+esc(a.name)+"</b>"+
-        ' <span class="muted small">المتبقي '+esc(fmtMoney(assetLiability(S,a),a.currency))+
-        (a.flexibleTargetDate?" — هدف الإنهاء "+esc(a.flexibleTargetDate)+" (غير ملزم)":"")+
-        '</span></span><button class="btn small" data-act="pay-flexible" data-id="'+a.id+'">تسجيل دفعة</button></div>').join("")+"</div>";
-  }
   const nw=netWorthByCurrency(S);
   return convertMap(S,nw,base(),field);
 }
@@ -676,6 +669,13 @@ function viewDashboard(){
   if(rows)html+='<div class="card" style="margin-top:16px"><h3>الثروة حسب العملة (دون تحويل)</h3>'+
     '<div style="overflow:auto"><table><tr><th>العملة</th><th>حسابات</th><th>أصول</th><th>مستحقات</th><th>التزامات</th><th>الصافي</th></tr>'+
     rows+"</table></div></div>";
+  if(flexibleAssets.length){
+    html+='<div class="card" style="margin-top:16px"><h3>دفعات مرنة — بدون جدول أو استحقاق</h3>'+
+      flexibleAssets.map(a=>'<div class="list-item"><span><b>'+esc(a.name)+"</b>"+
+        ' <span class="muted small">المتبقي '+esc(fmtMoney(assetLiability(S,a),a.currency))+
+        (a.flexibleTargetDate?" — هدف الإنهاء "+esc(a.flexibleTargetDate)+" (غير ملزم)":"")+
+        '</span></span><button class="btn small" data-act="pay-flexible" data-id="'+a.id+'">تسجيل دفعة</button></div>').join("")+"</div>";
+  }
   return html;
 }
 function viewAccounts(){
