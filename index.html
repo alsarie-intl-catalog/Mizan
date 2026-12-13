@@ -1558,7 +1558,7 @@ function readAttachment(file){
 /* ---------- CRUD dialogs ---------- */
 function dlgAccount(acc){
   openModal(acc?"تعديل حساب":"حساب جديد",[
-    {name:"name",label:"اسم الحساب",required:true,value:acc?acc.name:"",placeholder:"مثال: بنك مصر — جاري"},
+    {name:"name",label:"اسم الحساب",required:true,value:acc?acc.name:"",placeholder:"مثال: حساب بنكي جاري"},
     {name:"type",label:"النوع",type:"select",value:acc?acc.type:"bank",
       options:Object.keys(ACCOUNT_TYPES).map(k=>({value:k,label:ACCOUNT_TYPES[k]}))},
     {name:"currency",label:"العملة",type:"select",value:acc?acc.currency:base(),options:currencyOptions()},
@@ -1633,7 +1633,7 @@ function dlgTransfer(tx){
 function dlgAsset(asset){
   const isCredit=asset&&asset.method==="installments";
   openModal(asset?"تعديل أصل":"أصل / عقار جديد",[
-    {name:"name",label:"الاسم",required:true,value:asset?asset.name:"",placeholder:"مثال: شقة حدايق الاهرام"},
+    {name:"name",label:"الاسم",required:true,value:asset?asset.name:"",placeholder:"مثال: عقار سكني"},
     {name:"type",label:"النوع",type:"select",value:asset?asset.type:"property",
       options:Object.keys(ASSET_TYPES).map(k=>({value:k,label:ASSET_TYPES[k]}))},
     {name:"currency",label:"العملة",type:"select",value:asset?asset.currency:base(),options:currencyOptions()},
@@ -1833,7 +1833,7 @@ function dlgOpeningPayments(asset){
     '<button type="button" class="btn" data-op-act="add">＋ إضافة الدفعة</button></div>'+
     '<h4 style="margin:16px 0 6px">إضافة جماعية باللصق</h4>'+
     '<p class="small muted" style="margin-top:0">سطر لكل دفعة. التاريخ اختياري، ويقبل الأرقام العربية والفواصل. أمثلة:<br>'+
-    '<span class="num">1190000</span><br><span class="num">2025-01-15 150000</span><br>'+
+    '<span class="num">900000</span><br><span class="num">2025-01-15 150000</span><br>'+
     '<span class="num">15/01/2025 - 150,000 دفعة تعاقد</span></p>'+
     '<textarea id="opBulk" rows="6" style="width:100%" placeholder="الصق الدفعات هنا، سطراً لكل دفعة"></textarea>'+
     '<div class="toolbar" style="margin-top:8px">'+
@@ -2499,4 +2499,4 @@ $("#baseCurrencySel").onchange=async e=>{
 })();
 </script>
 </body>
-</html>
+      </html>
