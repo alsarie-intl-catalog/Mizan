@@ -1700,20 +1700,12 @@ async function shareReportPDF(btn){
 }
 
 function assetPdfModel(a){
-  const d=assetReportData(a),flex=isFlexibleAsset(a);
-  const method=a.method!=="installments"?"نقدي / بدون التزام"
-    :flex?"دفعات مرنة — حسب المتوفر (بدون جدول أو مواعيد استحقاق)":"أقساط ثابتة بجدول";
+  const d=assetReportData(a);
   const kvRows=[["النوع",ASSET_TYPES[a.type]||a.type]];
   if(a.seller)kvRows.push(["البائع",a.seller]);
   if(a.purchaseDate)kvRows.push(["تاريخ الشراء",a.purchaseDate]);
   kvRows.push(["قيمة الشراء",fmtMoney(a.purchasePriceMinor,a.currency)]);
   kvRows.push(["القيمة الحالية التقديرية",fmtMoney(a.currentValueMinor,a.currency)]);
-  kvRows.push(["طريقة السداد",method]);
-  if(flex&&a.flexibleTargetDate)kvRows.push(["هدف الإنهاء (غير ملزم)",a.flexibleTargetDate]);
-  if(d.monthly)kvRows.push(["المتوقع شهرياً (غير ملزم، للتخطيط فقط)",
-    fmtMoney(d.monthly,a.currency)]);
-  if(d.estMonths!=null)kvRows.push(["المدة التقديرية لإنهاء المتبقي بهذا المعدل",
-    d.estMonths+" شهر تقريباً"]);
   const rows=[];
   if(d.openingEntries.length){
     for(const e of d.openingEntries)
@@ -1721,19 +1713,18 @@ function assetPdfModel(a){
         "دفعة سابقة"+(e.note?" — "+e.note:"")]);
     if(d.openingRemainder>0)
       rows.push(["—",fmtMoney(d.openingRemainder,a.currency),"—","—",
-        "مدفوع سابقاً غير مفصّل"]);
+        "دفعة سابقة"]);
     else if(d.openingRemainder<0)
       rows.push(["—",fmtMoney(d.openingRemainder,a.currency),"—","—",
-        "زيادة التفصيل عن المدفوع سابقاً المعتمد (تسوية)"]);
+        "تسوية"]);
   }else if(d.opening>0)
     rows.push(["—",fmtMoney(d.opening,a.currency),"—","—",
-      "مدفوع سابقاً قبل التسجيل في التطبيق"]);
+      "دفعة سابقة"]);
   for(const t of d.payments){
     const acc=accById(t.accountId);
     rows.push([t.date,fmtMoney(t.amountMinor,a.currency),acc?acc.name:"—",
       t.feeMinor?fmtMoney(t.feeMinor,a.currency):"—",
-      t.description||t.notes||(t.type==="asset_purchase"?"مقدم شراء":
-        t.flexible?"دفعة مرنة":"دفعة قسط")]);
+      t.description||t.notes||(t.type==="asset_purchase"?"مقدم شراء":"دفعة")]);
   }
   rows.push(["الإجمالي المدفوع",fmtMoney(d.paid,a.currency),"","",""]);
   return {title:"تقرير "+a.name,blocks:[
@@ -1745,11 +1736,7 @@ function assetPdfModel(a){
       ["المتبقي (التزام)",fmtMoney(d.rem,a.currency)],
       ["نسبة السداد",d.pct+"%"]]},
     {type:"donut",pct:d.pct,label:"سُدد",
-      note:"المدفوع = مدفوع سابقاً قبل التسجيل "+fmtMoney(d.opening,a.currency)+
-        (d.openingEntries.length?" (مفصّل منه "+
-          fmtMoney(d.openingDetailSum,a.currency)+" في "+
-          d.openingEntries.length+" دفعة سابقة)":"")+
-        " + دفعات مسجلة في التطبيق "+fmtMoney(d.paid-d.opening,a.currency)+"."},
+      note:"إجمالي المدفوع يشمل الدفعات المفصّلة في سجل الدفعات أدناه."},
     {type:"h2",text:"سجل الدفعات"},
     {type:"table",heads:["التاريخ","المبلغ","الحساب","رسوم","ملاحظة"],
       widths:[1.1,1.5,1.2,1,2],rows:rows,boldLast:true},
@@ -1853,20 +1840,16 @@ function generalPdfModel(){
 function assetReportData(a){
   const paid=assetPaid(S,a),rem=assetLiability(S,a),opening=assetOpeningPaid(a);
   const pct=a.purchasePriceMinor?Math.min(100,Math.round(paid/a.purchasePriceMinor*100)):100;
-  const monthly=a.flexibleMonthlyMinor||0;
-  const estMonths=(monthly>0&&rem>0)?Math.round(rem/monthly*10)/10:null;
   const payments=S.transactions
     .filter(t=>t.assetId===a.id&&(t.type==="installment_payment"||t.type==="asset_purchase"))
     .sort((x,y)=>x.date<y.date?-1:x.date>y.date?1:(x.createdAt||0)-(y.createdAt||0));
   const openingEntries=openingPaymentsList(a);
   const openingDetailSum=openingPaymentsSum(a);
-  return {paid,rem,opening,pct,monthly,estMonths,payments,
+  return {paid,rem,opening,pct,payments,
     openingEntries,openingDetailSum,openingRemainder:opening-openingDetailSum};
 }
 function buildAssetReportHTML(a){
-  const d=assetReportData(a),flex=isFlexibleAsset(a);
-  const method=a.method!=="installments"?"نقدي / بدون التزام"
-    :flex?"دفعات مرنة — حسب المتوفر (بدون جدول أو مواعيد استحقاق)":"أقساط ثابتة بجدول";
+  const d=assetReportData(a);
   const row=(k,v)=>"<tr><td>"+esc(k)+"</td><td>"+v+"</td></tr>";
   let html='<div class="report-head"><h1>MIZAN | ميزان</h1>'+
     '<div class="meta">تقرير أصل — '+esc(a.name)+" — "+esc(todayISO())+"</div></div>";
@@ -1876,11 +1859,6 @@ function buildAssetReportHTML(a){
     (a.purchaseDate?row("تاريخ الشراء",esc(a.purchaseDate)):"")+
     row("قيمة الشراء",money(a.purchasePriceMinor,a.currency))+
     row("القيمة الحالية التقديرية",money(a.currentValueMinor,a.currency))+
-    row("طريقة السداد",esc(method))+
-    (flex&&a.flexibleTargetDate?row("هدف الإنهاء (غير ملزم)",esc(a.flexibleTargetDate)):"")+
-    (d.monthly?row("المتوقع شهرياً (غير ملزم، للتخطيط فقط)",money(d.monthly,a.currency)):"")+
-    (d.estMonths!=null?row("المدة التقديرية لإنهاء المتبقي بهذا المعدل",
-      '<span class="num">'+d.estMonths+"</span> شهر تقريباً"):"")+
     "</tbody></table></section>";
   const kpiR=(label,minor)=>'<div class="report-kpi"><div class="label">'+esc(label)+
     '</div><div class="value">'+esc(fmtMoney(minor,a.currency))+"</div></div>";
@@ -1888,12 +1866,9 @@ function buildAssetReportHTML(a){
     kpiR("إجمالي المدفوع",d.paid)+kpiR("المتبقي (التزام)",d.rem)+
     '<div class="report-kpi"><div class="label">نسبة السداد</div><div class="value">'+d.pct+"%</div></div></div>"+
     '<div class="donut-row" style="margin:10px 0 4px">'+donutPct(d.pct,"سُدد",120,false,true)+
-    '<div class="donut-text report-note" style="color:#5d6f66;margin-top:0">المدفوع = مدفوع سابقاً قبل التسجيل '+
-    esc(fmtMoney(d.opening,a.currency))+
-    (d.openingEntries.length?" (مفصّل منه "+esc(fmtMoney(d.openingDetailSum,a.currency))+
-      " في "+d.openingEntries.length+" دفعة سابقة)":"")+
-    " + دفعات مسجلة في التطبيق "+
-    esc(fmtMoney(d.paid-d.opening,a.currency))+".</div></div></section>";
+    '<div class="donut-text report-note" style="color:#5d6f66;margin-top:0">'+
+    "إجمالي المدفوع يشمل الدفعات المفصّلة في سجل الدفعات أدناه."+
+    "</div></div></section>";
   const rows=[];
   if(d.openingEntries.length){
     for(const e of d.openingEntries)
@@ -1901,18 +1876,18 @@ function buildAssetReportHTML(a){
         "</td><td>—</td><td>—</td><td>دفعة سابقة"+(e.note?" — "+esc(e.note):"")+"</td></tr>");
     if(d.openingRemainder>0)
       rows.push("<tr><td>—</td><td>"+money(d.openingRemainder,a.currency)+
-        "</td><td>—</td><td>—</td><td>مدفوع سابقاً غير مفصّل</td></tr>");
+        "</td><td>—</td><td>—</td><td>دفعة سابقة</td></tr>");
     else if(d.openingRemainder<0)
       rows.push("<tr><td>—</td><td>"+money(d.openingRemainder,a.currency)+
-        "</td><td>—</td><td>—</td><td>زيادة التفصيل عن المدفوع سابقاً المعتمد (تسوية)</td></tr>");
+        "</td><td>—</td><td>—</td><td>تسوية</td></tr>");
   }else if(d.opening>0)rows.push("<tr><td>—</td><td>"+money(d.opening,a.currency)+
-    "</td><td>—</td><td>—</td><td>مدفوع سابقاً قبل التسجيل في التطبيق</td></tr>");
+    "</td><td>—</td><td>—</td><td>دفعة سابقة</td></tr>");
   for(const t of d.payments){
     const acc=accById(t.accountId);
     rows.push("<tr><td>"+esc(t.date)+"</td><td>"+money(t.amountMinor,a.currency)+
       "</td><td>"+esc(acc?acc.name:"—")+"</td><td>"+
       (t.feeMinor?money(t.feeMinor,a.currency):"—")+"</td><td>"+
-      esc(t.description||t.notes||(t.type==="asset_purchase"?"مقدم شراء":t.flexible?"دفعة مرنة":"دفعة قسط"))+
+      esc(t.description||t.notes||(t.type==="asset_purchase"?"مقدم شراء":"دفعة"))+
       "</td></tr>");
   }
   rows.push('<tr><td><b>الإجمالي المدفوع</b></td><td><b>'+money(d.paid,a.currency)+
@@ -1923,17 +1898,13 @@ function buildAssetReportHTML(a){
   return html;
 }
 function buildAssetReportText(a){
-  const d=assetReportData(a),flex=isFlexibleAsset(a);
+  const d=assetReportData(a);
   const lines=["MIZAN | ميزان — تقرير "+a.name+" ("+todayISO()+")",
     "قيمة الشراء: "+fmtMoney(a.purchasePriceMinor,a.currency),
     "القيمة الحالية: "+fmtMoney(a.currentValueMinor,a.currency),
     "إجمالي المدفوع: "+fmtMoney(d.paid,a.currency)+" ("+d.pct+"%)",
-    "المتبقي: "+fmtMoney(d.rem,a.currency),
-    "طريقة السداد: "+(a.method!=="installments"?"نقدي / بدون التزام"
-      :flex?"دفعات مرنة حسب المتوفر":"أقساط ثابتة بجدول")];
+    "المتبقي: "+fmtMoney(d.rem,a.currency)];
   if(a.seller)lines.splice(1,0,"البائع: "+a.seller);
-  if(d.monthly)lines.push("المتوقع شهرياً (غير ملزم): "+fmtMoney(d.monthly,a.currency)+
-    (d.estMonths!=null?" — إنهاء المتبقي في نحو "+d.estMonths+" شهر بهذا المعدل":""));
   if(d.openingEntries.length||d.payments.length||d.opening>0){
     lines.push("","سجل الدفعات:");
     if(d.openingEntries.length){
@@ -1941,15 +1912,14 @@ function buildAssetReportText(a){
         lines.push("• "+(e.date||"بدون تاريخ")+" — "+fmtMoney(e.amountMinor,a.currency)+
           " — دفعة سابقة"+(e.note?" — "+e.note:""));
       if(d.openingRemainder>0)
-        lines.push("• بدون تاريخ — "+fmtMoney(d.openingRemainder,a.currency)+" — مدفوع سابقاً غير مفصّل");
+        lines.push("• بدون تاريخ — "+fmtMoney(d.openingRemainder,a.currency)+" — دفعة سابقة");
       else if(d.openingRemainder<0)
-        lines.push("• تسوية — "+fmtMoney(d.openingRemainder,a.currency)+
-          " — زيادة التفصيل عن المدفوع سابقاً المعتمد");
+        lines.push("• تسوية — "+fmtMoney(d.openingRemainder,a.currency)+" — تسوية");
     }else if(d.opening>0)
-      lines.push("• بدون تاريخ — "+fmtMoney(d.opening,a.currency)+" — مدفوع سابقاً قبل التسجيل");
+      lines.push("• بدون تاريخ — "+fmtMoney(d.opening,a.currency)+" — دفعة سابقة");
     for(const t of d.payments)
       lines.push("• "+t.date+" — "+fmtMoney(t.amountMinor,a.currency)+" — "+
-        (t.description||t.notes||(t.type==="asset_purchase"?"مقدم شراء":t.flexible?"دفعة مرنة":"دفعة قسط")));
+        (t.description||t.notes||(t.type==="asset_purchase"?"مقدم شراء":"دفعة")));
     lines.push("الإجمالي المدفوع: "+fmtMoney(d.paid,a.currency));
   }
   return lines.join("\n");
