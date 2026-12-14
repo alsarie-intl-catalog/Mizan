@@ -206,10 +206,11 @@ label.field>span{display:block;font-size:13.5px;font-weight:700;margin-bottom:5p
 <div class="report-overlay" id="reportOverlay" role="dialog" aria-modal="true" aria-label="معاينة التقرير">
   <div class="report-shell">
     <div class="report-actions">
-      <button class="btn" data-report-act="print">📄 حفظ أو مشاركة PDF</button>
+      <button class="btn" data-report-act="share-pdf">📄 مشاركة PDF مباشرة</button>
+      <button class="btn ghost" data-report-act="print">طباعة</button>
       <button class="btn ghost" data-report-act="share-text">مشاركة ملخص نصي</button>
       <button class="btn ghost" data-report-act="close">إغلاق</button>
-      <div class="report-hint">لحفظ التقرير PDF أو إرساله واتساب: اضغط «حفظ أو مشاركة PDF»، ثم من نافذة الطباعة في أندرويد اختر «حفظ بصيغة PDF» لحفظه على هاتفك، أو اختر واتساب لإرساله مباشرة. أما «مشاركة ملخص نصي» فترسل ملخصاً قصيراً كنص.</div>
+      <div class="report-hint">«مشاركة PDF مباشرة» تُنشئ ملف PDF فعلياً على جهازك وتفتح قائمة المشاركة لإرساله واتساب أو غيره مباشرة دون طابعة؛ وإن لم يدعم جهازك مشاركة الملفات يُنزَّل الملف على هاتفك. «طباعة» خيار إضافي، و«مشاركة ملخص نصي» ترسل ملخصاً قصيراً كنص.</div>
     </div>
     <div class="report-sheet" id="reportPrintArea"></div>
   </div>
@@ -1325,15 +1326,20 @@ function buildReportText(){
   return lines.join("\n");
 }
 let currentReport=null;
-function openReportPreview(html,text){
-  currentReport={html:html||buildReportHTML(),text:text||buildReportText()};
+function openReportPreview(html,text,pdfModel,fileBase,title){
+  currentReport={html:html||buildReportHTML(),text:text||buildReportText(),
+    pdfModel:pdfModel||(()=>generalPdfModel()),
+    fileBase:fileBase||("تقرير-ميزان-المالي-"+todayISO()),
+    title:title||"MIZAN | ميزان — تقرير مالي"};
   $("#reportPrintArea").innerHTML=currentReport.html;
   $("#reportOverlay").classList.add("open");
   $("#reportOverlay").scrollTop=0;
 }
 function openAssetReport(asset){
   if(!asset)return;
-  openReportPreview(buildAssetReportHTML(asset),buildAssetReportText(asset));
+  openReportPreview(buildAssetReportHTML(asset),buildAssetReportText(asset),
+    ()=>assetPdfModel(asset),"تقرير-"+asset.name,
+    "MIZAN | ميزان — تقرير "+asset.name);
 }
 function closeReportPreview(){$("#reportOverlay").classList.remove("open")}
 function printReport(){
@@ -1361,6 +1367,424 @@ async function shareReportText(){
     }
     toast("نُسخ الملخص النصي — الصقه في واتساب أو أي تطبيق");
   }catch(err){toast("تعذّرت المشاركة والنسخ في هذا المتصفح",true)}
+}
+
+/* ----- direct PDF file: canvas pages -> hand-written PDF, all local ----- */
+/*PDF_PURE_START*/
+/* Assemble a valid multi-page PDF from JPEG page images. Pure byte work,
+   no DOM, so it can be unit-tested outside the browser. */
+function buildPdfBytes(pages){
+  const enc=new TextEncoder();
+  const chunks=[];let length=0;
+  const push=b=>{chunks.push(b);length+=b.length};
+  const pushStr=s=>push(enc.encode(s));
+  const offsets=[];
+  const pageW=595.28,pageH=841.89; /* A4 in points */
+  const objCount=2+pages.length*3;
+  pushStr("%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+  const beginObj=n=>{offsets[n]=length;pushStr(n+" 0 obj\n")};
+  beginObj(1);pushStr("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+  const kids=pages.map((p,i)=>(3+i*3)+" 0 R").join(" ");
+  beginObj(2);pushStr("<< /Type /Pages /Kids ["+kids+"] /Count "+pages.length+" >>\nendobj\n");
+  pages.forEach((p,i)=>{
+    const pageObj=3+i*3,contentObj=pageObj+1,imageObj=pageObj+2;
+    beginObj(pageObj);
+    pushStr("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 "+pageW+" "+pageH+"] "+
+      "/Resources << /XObject << /Im"+i+" "+imageObj+" 0 R >> >> "+
+      "/Contents "+contentObj+" 0 R >>\nendobj\n");
+    const content="q "+pageW+" 0 0 "+pageH+" 0 0 cm /Im"+i+" Do Q\n";
+    beginObj(contentObj);
+    pushStr("<< /Length "+content.length+" >>\nstream\n"+content+"endstream\nendobj\n");
+    beginObj(imageObj);
+    pushStr("<< /Type /XObject /Subtype /Image /Width "+p.w+" /Height "+p.h+
+      " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode "+
+      "/Length "+p.bytes.length+" >>\nstream\n");
+    push(p.bytes);pushStr("\nendstream\nendobj\n");
+  });
+  const xrefPos=length;
+  pushStr("xref\n0 "+(objCount+1)+"\n0000000000 65535 f \n");
+  for(let n=1;n<=objCount;n++)
+    pushStr(String(offsets[n]).padStart(10,"0")+" 00000 n \n");
+  pushStr("trailer\n<< /Size "+(objCount+1)+" /Root 1 0 R >>\nstartxref\n"+
+    xrefPos+"\n%%EOF\n");
+  const out=new Uint8Array(length);let at=0;
+  for(const c of chunks){out.set(c,at);at+=c.length}
+  return out;
+}
+function pdfFileName(base){
+  const clean=String(base||"").replace(/[\\\/:*?"<>|]/g," ").trim()
+    .replace(/\s+/g,"-").replace(/^-+|-+$/g,"");
+  return (clean||"تقرير-ميزان")+".pdf";
+}
+/*PDF_PURE_END*/
+
+/* Draw the report model onto A4 canvases (Arabic RTL, system fonts) and
+   return JPEG pages. Model blocks: head, h2, kv, kpis, donut, table,
+   note, foot. Pagination flows blocks across pages as needed. */
+async function renderReportPdfBlob(model){
+  const PW=1240,PH=1754,M=84,CW=PW-2*M;
+  const INK="#17352a",MUTED="#5d6f66",GREEN="#0e8a63",BORDER="#dce6df",
+    SOFT="#f7faf8",HEADBG="#f2f7f4";
+  const FONT="'Segoe UI',Tahoma,Arial,sans-serif";
+  const pages=[];let cv,ctx,y;
+  function newPage(first){
+    cv=document.createElement("canvas");cv.width=PW;cv.height=PH;
+    ctx=cv.getContext("2d");
+    ctx.fillStyle="#ffffff";ctx.fillRect(0,0,PW,PH);
+    ctx.direction="rtl";ctx.textBaseline="top";
+    pages.push(cv);y=M;
+    if(!first){
+      ctx.fillStyle=GREEN;ctx.font="700 30px "+FONT;ctx.textAlign="right";
+      ctx.fillText("MIZAN | ميزان",PW-M,y);
+      ctx.fillStyle=MUTED;ctx.font="26px "+FONT;ctx.textAlign="left";
+      ctx.direction="ltr";ctx.fillText(model.title||"",M,y+4);ctx.direction="rtl";
+      y+=58;ctx.strokeStyle=BORDER;ctx.lineWidth=2;
+      ctx.beginPath();ctx.moveTo(M,y);ctx.lineTo(PW-M,y);ctx.stroke();y+=36;
+    }
+  }
+  function ensure(h){if(y+h>PH-M-40)newPage(false)}
+  function wrap(text,maxW){
+    const words=String(text==null?"":text).split(/\s+/).filter(Boolean);
+    if(!words.length)return [""];
+    const lines=[];let line="";
+    for(const w of words){
+      const trial=line?line+" "+w:w;
+      if(ctx.measureText(trial).width<=maxW||!line)line=trial;
+      else{lines.push(line);line=w}
+    }
+    if(line)lines.push(line);
+    return lines;
+  }
+  function drawLines(lines,x,yy,lh){
+    ctx.textAlign="right";
+    lines.forEach((ln,i)=>ctx.fillText(ln,x,yy+i*lh));
+    return lines.length*lh;
+  }
+  function roundRect(x,yy,w,h,r){
+    ctx.beginPath();
+    ctx.moveTo(x+r,yy);ctx.lineTo(x+w-r,yy);ctx.arcTo(x+w,yy,x+w,yy+r,r);
+    ctx.lineTo(x+w,yy+h-r);ctx.arcTo(x+w,yy+h,x+w-r,yy+h,r);
+    ctx.lineTo(x+r,yy+h);ctx.arcTo(x,yy+h,x,yy+h-r,r);
+    ctx.lineTo(x,yy+r);ctx.arcTo(x,yy,x+r,yy,r);ctx.closePath();
+  }
+  newPage(true);
+  for(const b of model.blocks){
+    if(b.type==="head"){
+      const grad=ctx.createLinearGradient(PW-M,y,M,y+180);
+      grad.addColorStop(0,"#0a3d2c");grad.addColorStop(1,GREEN);
+      ctx.fillStyle=grad;roundRect(M,y,CW,180,26);ctx.fill();
+      ctx.fillStyle="#ffffff";ctx.font="800 58px "+FONT;
+      drawLines(["MIZAN | ميزان"],PW-M-40,y+30,70);
+      ctx.font="30px "+FONT;ctx.fillStyle="rgba(255,255,255,.88)";
+      drawLines(wrap(b.subtitle,CW-80),PW-M-40,y+112,40);
+      y+=180+44;
+    }else if(b.type==="h2"){
+      ensure(170);
+      ctx.fillStyle=INK;ctx.font="800 40px "+FONT;
+      y+=drawLines(wrap(b.text,CW),PW-M,y,52)+14;
+    }else if(b.type==="kv"){
+      for(const pair of b.rows){
+        ctx.font="32px "+FONT;
+        const labelLines=wrap(pair[0],CW*0.42);
+        ctx.font="700 32px "+FONT;
+        const valueLines=wrap(pair[1],CW*0.52);
+        const h=Math.max(labelLines.length,valueLines.length)*44+22;
+        ensure(h+6);
+        ctx.fillStyle=MUTED;ctx.font="32px "+FONT;
+        drawLines(labelLines,PW-M,y,44);
+        ctx.fillStyle=INK;ctx.font="700 32px "+FONT;
+        drawLines(valueLines,M+CW*0.52,y,44);
+        y+=h;
+        ctx.strokeStyle=BORDER;ctx.lineWidth=1.5;
+        ctx.beginPath();ctx.moveTo(M,y);ctx.lineTo(PW-M,y);ctx.stroke();y+=10;
+      }
+      y+=22;
+    }else if(b.type==="kpis"){
+      const per=3,gap=22,bw=(CW-gap*(per-1))/per,bh=138;
+      for(let i=0;i<b.items.length;i+=per){
+        ensure(bh+gap);
+        b.items.slice(i,i+per).forEach((item,j)=>{
+          const x=PW-M-bw-j*(bw+gap);
+          ctx.fillStyle=SOFT;roundRect(x,y,bw,bh,20);ctx.fill();
+          ctx.strokeStyle=BORDER;ctx.lineWidth=2;roundRect(x,y,bw,bh,20);ctx.stroke();
+          ctx.fillStyle=MUTED;ctx.font="27px "+FONT;
+          drawLines(wrap(item[0],bw-36),x+bw-20,y+18,36);
+          let size=37;ctx.font="800 "+size+"px "+FONT;
+          while(ctx.measureText(item[1]).width>bw-36&&size>22){
+            size-=2;ctx.font="800 "+size+"px "+FONT;
+          }
+          ctx.fillStyle=INK;drawLines([item[1]],x+bw-20,y+74,48);
+        });
+        y+=bh+gap;
+      }
+      y+=12;
+    }else if(b.type==="donut"){
+      const R=104,boxH=2*R+16;
+      ensure(boxH+20);
+      const cx=PW-M-R-6,cy=y+R+8;
+      ctx.lineWidth=24;ctx.strokeStyle="#eef4f0";
+      ctx.beginPath();ctx.arc(cx,cy,R-12,0,Math.PI*2);ctx.stroke();
+      const pct=Math.max(0,Math.min(100,Math.round(Number(b.pct)||0)));
+      if(pct>0){
+        ctx.strokeStyle=b.over?"#c0392b":GREEN;ctx.lineCap="round";
+        ctx.beginPath();
+        ctx.arc(cx,cy,R-12,-Math.PI/2,-Math.PI/2+Math.PI*2*pct/100);
+        ctx.stroke();ctx.lineCap="butt";
+      }
+      ctx.fillStyle=INK;ctx.font="800 56px "+FONT;ctx.textAlign="center";
+      ctx.direction="ltr";ctx.fillText(Math.round(Number(b.pct)||0)+"%",cx,cy-44);
+      ctx.direction="rtl";
+      ctx.fillStyle=MUTED;ctx.font="28px "+FONT;
+      ctx.fillText(b.label||"",cx,cy+22);
+      if(b.note){
+        ctx.font="29px "+FONT;ctx.fillStyle=MUTED;
+        const noteW=CW-2*R-70;
+        drawLines(wrap(b.note,noteW),PW-M-2*R-44,y+26,42);
+      }
+      y+=boxH+30;
+    }else if(b.type==="table"){
+      const weights=b.widths||b.heads.map(()=>1);
+      const totalW=weights.reduce((s,w)=>s+w,0);
+      const colW=weights.map(w=>CW*w/totalW);
+      const colRight=[];let acc=PW-M;
+      colW.forEach(w=>{colRight.push(acc);acc-=w});
+      const drawRow=(cells,opts)=>{
+        ctx.font=(opts.bold?"700 ":"")+"29px "+FONT;
+        const wrapped=cells.map((c,i)=>wrap(c,colW[i]-28));
+        const h=Math.max.apply(null,wrapped.map(l=>l.length))*40+24;
+        if(y+h>PH-M-40){newPage(false);if(!opts.head)drawRow(b.heads,{head:true,bold:true})}
+        if(opts.head){ctx.fillStyle=HEADBG;ctx.fillRect(M,y,CW,h)}
+        ctx.fillStyle=opts.head?MUTED:INK;
+        ctx.font=(opts.bold?"700 ":"")+"29px "+FONT;
+        wrapped.forEach((lines,i)=>drawLines(lines,colRight[i]-14,y+12,40));
+        y+=h;
+        ctx.strokeStyle=BORDER;ctx.lineWidth=1.5;
+        ctx.beginPath();ctx.moveTo(M,y);ctx.lineTo(PW-M,y);ctx.stroke();
+      };
+      if(!b.rows.length){
+        ensure(70);ctx.fillStyle=MUTED;ctx.font="29px "+FONT;
+        y+=drawLines(["لا توجد بيانات"],PW-M,y,40)+26;
+      }else{
+        ensure(150);
+        drawRow(b.heads,{head:true,bold:true});
+        b.rows.forEach((r,i)=>drawRow(r,{bold:!!(b.boldLast&&i===b.rows.length-1)}));
+        y+=30;
+      }
+    }else if(b.type==="note"){
+      ctx.font="28px "+FONT;
+      const lines=wrap(b.text,CW);
+      ensure(lines.length*40+30);
+      ctx.fillStyle=MUTED;y+=drawLines(lines,PW-M,y,40)+26;
+    }else if(b.type==="foot"){
+      ctx.font="25px "+FONT;
+      const lines=wrap(b.text,CW);
+      ensure(lines.length*36+30);
+      ctx.fillStyle=MUTED;y+=drawLines(lines,PW-M,y,36)+10;
+    }
+  }
+  /* footer with page numbers on every page */
+  pages.forEach((page,i)=>{
+    const c=page.getContext("2d");
+    c.direction="rtl";c.textBaseline="top";
+    c.fillStyle=MUTED;c.font="24px "+FONT;c.textAlign="center";
+    c.fillText("صفحة "+(i+1)+" من "+pages.length+" — MIZAN | ميزان",PW/2,PH-62);
+  });
+  const jpegPages=[];
+  for(const page of pages){
+    const blob=await new Promise(res=>page.toBlob(res,"image/jpeg",0.92));
+    let bytes;
+    if(blob)bytes=new Uint8Array(await blob.arrayBuffer());
+    else{
+      const b64=page.toDataURL("image/jpeg",0.92).split(",")[1];
+      const bin=atob(b64);bytes=new Uint8Array(bin.length);
+      for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);
+    }
+    jpegPages.push({bytes:bytes,w:PW,h:PH});
+  }
+  return new Blob([buildPdfBytes(jpegPages)],{type:"application/pdf"});
+}
+function downloadBlob(blob,name){
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement("a");
+  a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),4000);
+}
+/* Primary report action: build a real PDF file and share it directly
+   (WhatsApp etc.); download it when file sharing is unavailable. */
+async function shareReportPDF(btn){
+  if(!currentReport)openReportPreview();
+  const oldLabel=btn?btn.textContent:"";
+  if(btn){btn.disabled=true;btn.textContent="⏳ جارٍ إنشاء ملف PDF…"}
+  try{
+    const model=currentReport.pdfModel();
+    const blob=await renderReportPdfBlob(model);
+    const name=pdfFileName(currentReport.fileBase);
+    const file=new File([blob],name,{type:"application/pdf"});
+    if(navigator.canShare&&navigator.canShare({files:[file]})){
+      try{
+        await navigator.share({files:[file],title:currentReport.title||"MIZAN | ميزان"});
+        return;
+      }catch(err){
+        if(err&&err.name==="AbortError")return; /* user cancelled: stay quiet */
+      }
+    }
+    downloadBlob(blob,name);
+    toast("نُزّل ملف PDF على جهازك — أرسله من التنزيلات لأي تطبيق");
+  }catch(err){
+    toast("تعذّر إنشاء ملف PDF في هذا المتصفح — جرّب زر الطباعة",true);
+  }finally{
+    if(btn){btn.disabled=false;btn.textContent=oldLabel}
+  }
+}
+
+function assetPdfModel(a){
+  const d=assetReportData(a),flex=isFlexibleAsset(a);
+  const method=a.method!=="installments"?"نقدي / بدون التزام"
+    :flex?"دفعات مرنة — حسب المتوفر (بدون جدول أو مواعيد استحقاق)":"أقساط ثابتة بجدول";
+  const kvRows=[["النوع",ASSET_TYPES[a.type]||a.type]];
+  if(a.seller)kvRows.push(["البائع",a.seller]);
+  if(a.purchaseDate)kvRows.push(["تاريخ الشراء",a.purchaseDate]);
+  kvRows.push(["قيمة الشراء",fmtMoney(a.purchasePriceMinor,a.currency)]);
+  kvRows.push(["القيمة الحالية التقديرية",fmtMoney(a.currentValueMinor,a.currency)]);
+  kvRows.push(["طريقة السداد",method]);
+  if(flex&&a.flexibleTargetDate)kvRows.push(["هدف الإنهاء (غير ملزم)",a.flexibleTargetDate]);
+  if(d.monthly)kvRows.push(["المتوقع شهرياً (غير ملزم، للتخطيط فقط)",
+    fmtMoney(d.monthly,a.currency)]);
+  if(d.estMonths!=null)kvRows.push(["المدة التقديرية لإنهاء المتبقي بهذا المعدل",
+    d.estMonths+" شهر تقريباً"]);
+  const rows=[];
+  if(d.openingEntries.length){
+    for(const e of d.openingEntries)
+      rows.push([e.date||"—",fmtMoney(e.amountMinor,a.currency),"—","—",
+        "دفعة سابقة"+(e.note?" — "+e.note:"")]);
+    if(d.openingRemainder>0)
+      rows.push(["—",fmtMoney(d.openingRemainder,a.currency),"—","—",
+        "مدفوع سابقاً غير مفصّل"]);
+    else if(d.openingRemainder<0)
+      rows.push(["—",fmtMoney(d.openingRemainder,a.currency),"—","—",
+        "زيادة التفصيل عن المدفوع سابقاً المعتمد (تسوية)"]);
+  }else if(d.opening>0)
+    rows.push(["—",fmtMoney(d.opening,a.currency),"—","—",
+      "مدفوع سابقاً قبل التسجيل في التطبيق"]);
+  for(const t of d.payments){
+    const acc=accById(t.accountId);
+    rows.push([t.date,fmtMoney(t.amountMinor,a.currency),acc?acc.name:"—",
+      t.feeMinor?fmtMoney(t.feeMinor,a.currency):"—",
+      t.description||t.notes||(t.type==="asset_purchase"?"مقدم شراء":
+        t.flexible?"دفعة مرنة":"دفعة قسط")]);
+  }
+  rows.push(["الإجمالي المدفوع",fmtMoney(d.paid,a.currency),"","",""]);
+  return {title:"تقرير "+a.name,blocks:[
+    {type:"head",subtitle:"تقرير أصل — "+a.name+" — "+todayISO()},
+    {type:"h2",text:a.name},
+    {type:"kv",rows:kvRows},
+    {type:"h2",text:"ملخص السداد"},
+    {type:"kpis",items:[["إجمالي المدفوع",fmtMoney(d.paid,a.currency)],
+      ["المتبقي (التزام)",fmtMoney(d.rem,a.currency)],
+      ["نسبة السداد",d.pct+"%"]]},
+    {type:"donut",pct:d.pct,label:"سُدد",
+      note:"المدفوع = مدفوع سابقاً قبل التسجيل "+fmtMoney(d.opening,a.currency)+
+        (d.openingEntries.length?" (مفصّل منه "+
+          fmtMoney(d.openingDetailSum,a.currency)+" في "+
+          d.openingEntries.length+" دفعة سابقة)":"")+
+        " + دفعات مسجلة في التطبيق "+fmtMoney(d.paid-d.opening,a.currency)+"."},
+    {type:"h2",text:"سجل الدفعات"},
+    {type:"table",heads:["التاريخ","المبلغ","الحساب","رسوم","ملاحظة"],
+      widths:[1.1,1.5,1.2,1,2],rows:rows,boldLast:true},
+    {type:"foot",text:"أُنشئ هذا التقرير محلياً من تطبيق MIZAN | ميزان على جهازك — "+
+      todayISO()+". الأرقام كما هي مسجلة في التطبيق وقت الإنشاء."}
+  ]};
+}
+function generalPdfModel(){
+  const t=reportTotals(),b=base();
+  const unconv=t.net.unconverted.concat(t.flow.unconverted);
+  const blocks=[
+    {type:"head",subtitle:"تقرير مالي — "+todayISO()+
+      " — عملة العرض الأساسية: "+b},
+    {type:"h2",text:"الملخص"},
+    {type:"kpis",items:[
+      ["صافي الثروة",fmtMoney(t.net.total,b)],
+      ["إجمالي الأصول",fmtMoney(t.grossAssets,b)],
+      ["إجمالي الالتزامات",fmtMoney(t.lia.total,b)],
+      ["السيولة (حسابات)",fmtMoney(t.liquidity.total,b)],
+      ["مستحقات لدى الآخرين",fmtMoney(t.receivables.total,b)],
+      ["دخل "+monthLabel(t.ym),fmtMoney(t.flow.income,b)],
+      ["مصروفات "+monthLabel(t.ym),fmtMoney(t.flow.expense,b)]]}
+  ];
+  if(unconv.length)blocks.push({type:"note",
+    text:"⚠ مبالغ غير محوَّلة لعدم وجود سعر صرف (لا تُجمع مع "+b+"): "+
+      unconv.map(u=>fmtMoney(u.amountMinor,u.currency)).join("، ")});
+  blocks.push({type:"h2",text:"الثروة حسب العملة (دون جمع عملات غير محوَّلة)"});
+  blocks.push({type:"table",
+    heads:["العملة","حسابات","أصول","مستحقات","التزامات","الصافي"],
+    widths:[0.8,1.3,1.3,1.3,1.3,1.3],
+    rows:Object.keys(t.nw).map(c=>[c,fmtMoney(t.nw[c].accounts),
+      fmtMoney(t.nw[c].assets),fmtMoney(t.nw[c].receivables),
+      fmtMoney(t.nw[c].liabilities),fmtMoney(t.nw[c].net)])});
+  blocks.push({type:"h2",text:"الحسابات"});
+  blocks.push({type:"table",heads:["الحساب","النوع","العملة","الرصيد"],
+    widths:[2,1.2,0.8,1.6],
+    rows:S.accounts.map(a=>[a.name,ACCOUNT_TYPES[a.type]||a.type,a.currency,
+      fmtMoney(accountBalance(S,a.id),a.currency)])});
+  blocks.push({type:"h2",text:"الأصول والعقارات"});
+  blocks.push({type:"table",
+    heads:["الأصل","القيمة الحالية","قيمة الشراء","المدفوع","المتبقي (التزام)",
+      "نسبة السداد","طريقة السداد"],
+    widths:[1.6,1.4,1.4,1.4,1.4,0.9,1.6],
+    rows:S.assets.map(a=>{
+      const paid=assetPaid(S,a),rem=assetLiability(S,a);
+      const pct=a.purchasePriceMinor?
+        Math.min(100,Math.round(paid/a.purchasePriceMinor*100)):100;
+      const method=a.method!=="installments"?"نقدي / بدون التزام"
+        :isFlexibleAsset(a)?"دفعات مرنة — حسب المتوفر":"أقساط ثابتة بجدول";
+      return [a.name,fmtMoney(a.currentValueMinor,a.currency),
+        fmtMoney(a.purchasePriceMinor,a.currency),fmtMoney(paid,a.currency),
+        fmtMoney(rem,a.currency),pct+"%",method];
+    })});
+  blocks.push({type:"h2",text:"الديون والمستحقات"});
+  blocks.push({type:"table",heads:["الشخص","النوع","المتبقي","الاستحقاق"],
+    widths:[2,1.2,1.6,1.2],
+    rows:S.debts.map(d=>[d.person,d.kind==="receivable"?"مستحق لي":"مستحق عليّ",
+      fmtMoney(debtRemaining(S,d),d.currency),d.dueDate||"—"])});
+  if(S.budgets.length){
+    blocks.push({type:"h2",text:"الميزانيات"});
+    blocks.push({type:"table",heads:["الميزانية","الشهر","المصروف","الحد"],
+      widths:[2.2,1,1.5,1.5],
+      rows:S.budgets.map(x=>[x.categoryId?
+        ((catById(x.categoryId)||{}).name||"تصنيف"):"الإنفاق الشهري كاملاً",
+        x.month||t.ym,fmtMoney(budgetSpent(x),x.currency),
+        fmtMoney(x.amountMinor,x.currency)])});
+  }
+  if(S.goals.length){
+    blocks.push({type:"h2",text:"الأهداف المالية"});
+    blocks.push({type:"table",
+      heads:["الهدف","المُدَّخر","المستهدف","نسبة الإنجاز"],
+      widths:[2.2,1.5,1.5,1.1],
+      rows:S.goals.map(g=>[g.name,fmtMoney(g.savedMinor||0,g.currency),
+        fmtMoney(g.targetMinor,g.currency),
+        (g.targetMinor?Math.round((g.savedMinor||0)/g.targetMinor*100):0)+"%"])});
+  }
+  const recent=S.transactions.slice()
+    .sort((x,y)=>x.date<y.date?1:x.date>y.date?-1:
+      (y.createdAt||0)-(x.createdAt||0)).slice(0,30);
+  blocks.push({type:"h2",text:"أحدث العمليات (آخر 30)"});
+  blocks.push({type:"table",
+    heads:["التاريخ","النوع","الوصف / التصنيف","الحساب","المبلغ"],
+    widths:[1.1,1.2,2.2,1.3,1.5],
+    rows:recent.map(tx=>{
+      const acc=accById(tx.accountId);
+      const cat=tx.categoryId?(catById(tx.categoryId)||{}).name:"";
+      const desc=tx.description||cat||TX_LABELS[tx.type]||tx.type;
+      const sign=(tx.type==="income"||tx.type==="debt_collect"||
+        tx.type==="debt_borrow")?"+":"−";
+      return [tx.date,tx.flexible?"دفعة مرنة":(TX_LABELS[tx.type]||tx.type),
+        desc+(cat&&tx.description?" — "+cat:""),acc?acc.name:"—",
+        sign+fmtMoney(tx.amountMinor,tx.currency)];
+    })});
+  blocks.push({type:"foot",
+    text:"أُنشئ هذا التقرير محلياً من تطبيق MIZAN | ميزان على جهازك — "+
+      todayISO()+". الأرقام كما هي مسجلة في التطبيق وقت الإنشاء."});
+  return {title:"تقرير مالي",blocks:blocks};
 }
 
 /* ----- single-asset report (e.g. apartment only) ----- */
@@ -2506,7 +2930,8 @@ async function handleAction(act,id,btn){
 document.querySelectorAll("[data-report-act]").forEach(btn=>{
   btn.onclick=()=>{
     const a=btn.dataset.reportAct;
-    if(a==="print")printReport();
+    if(a==="share-pdf")shareReportPDF(btn);
+    else if(a==="print")printReport();
     else if(a==="share-text")shareReportText();
     else if(a==="close")closeReportPreview();
   };

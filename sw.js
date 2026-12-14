@@ -1,5 +1,5 @@
 /* MIZAN service worker — cache-first app shell, works offline after first visit */
-const CACHE = "mizan-v9";
+const CACHE = "mizan-v10";
 const ASSETS = ["./", "./index.html", "./manifest.webmanifest", "./icon.svg", "./icon-192.png", "./icon-512.png"];
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));
