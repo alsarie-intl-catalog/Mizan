@@ -217,6 +217,68 @@ label.field>span{display:block;font-size:13.5px;font-weight:700;margin-bottom:5p
 </div>
 <input type="file" id="filePicker" style="display:none">
 <script>
+/* ---------- boot watchdog + service-worker auto-update ----------
+   Runs before the main app script so that (a) a failure in the main
+   script still shows a clear recovery message instead of a blank or
+   stuck page, and (b) app updates are picked up automatically.
+   Recovery only ever reloads the page — it never touches stored data. */
+(function(){
+  "use strict";
+  var bootDone=false, recoveryShown=false;
+  function showRecovery(){
+    if(bootDone||recoveryShown||!document.body)return;
+    recoveryShown=true;
+    var d=document.createElement("div");
+    d.id="bootRecovery";d.setAttribute("role","alertdialog");d.setAttribute("aria-label","تعذّر فتح ميزان");
+    d.style.cssText="position:fixed;inset:0;z-index:200;background:linear-gradient(160deg,#0a3d2c,#0e8a63);display:grid;place-items:center;padding:20px;font-family:'Segoe UI',Tahoma,Arial,sans-serif";
+    d.innerHTML='<div style="background:#fff;color:#14201a;border-radius:22px;padding:34px 30px;max-width:400px;width:100%;text-align:center;box-shadow:0 24px 60px rgba(0,0,0,.35)">'+
+      '<div style="font-size:52px">⚖</div><h2 style="margin:6px 0">MIZAN | ميزان</h2>'+
+      '<p style="line-height:1.9">تأخّر فتح التطبيق أو حدث خطأ أثناء الإقلاع.<br>بياناتك المالية محفوظة على جهازك ولم تُمسّ.</p>'+
+      '<button type="button" id="bootRetry" style="background:#0b6e4f;color:#fff;border:0;border-radius:12px;padding:13px 34px;font-size:17px;font-weight:700;cursor:pointer">إعادة المحاولة</button>'+
+      '<p style="color:#5d6f66;font-size:13px;line-height:1.8;margin-top:14px">إن تكررت المشكلة، تأكد من اتصال الإنترنت ثم أعد المحاولة. لا تمسح بيانات الموقع أبداً — بياناتك تعيش فيه.</p></div>';
+    document.body.appendChild(d);
+    document.getElementById("bootRetry").onclick=function(){location.reload()};
+  }
+  window.__mizanBootDone=function(){
+    bootDone=true;
+    var d=document.getElementById("bootRecovery");
+    if(d)d.remove();
+    recoveryShown=false;
+  };
+  window.__mizanBootFailed=showRecovery;
+  setTimeout(showRecovery,12000);
+  window.addEventListener("error",function(){setTimeout(showRecovery,600)});
+  window.addEventListener("unhandledrejection",function(){setTimeout(showRecovery,600)});
+
+  /* Reload at most once per 30s when a new service worker takes over,
+     so an update applies immediately but can never loop. */
+  /*SW_RELOAD_GUARD_START*/
+  function shouldReloadForUpdate(lastReloadAt,now){
+    return !lastReloadAt||(now-lastReloadAt)>=30000;
+  }
+  /*SW_RELOAD_GUARD_END*/
+  if("serviceWorker" in navigator&&/^https?:$/.test(location.protocol)){
+    var hadController=!!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener("controllerchange",function(){
+      if(!hadController)return; /* first install: no reload needed */
+      var last=0;
+      try{last=Number(sessionStorage.getItem("mizan-sw-reloaded-at"))||0}catch(e){}
+      if(!shouldReloadForUpdate(last,Date.now()))return;
+      try{sessionStorage.setItem("mizan-sw-reloaded-at",String(Date.now()))}catch(e){}
+      location.reload();
+    });
+    navigator.serviceWorker.register("sw.js",{updateViaCache:"none"}).then(function(reg){
+      var check=function(){reg.update().catch(function(){})};
+      check();
+      document.addEventListener("visibilitychange",function(){
+        if(document.visibilityState==="visible")check();
+      });
+      window.addEventListener("focus",check);
+    }).catch(function(){});
+  }
+})();
+</script>
+<script>
 "use strict";
 /* ============================================================
    MIZAN | ميزان — standalone, local-first personal finance
@@ -2764,6 +2826,8 @@ $("#filePicker").addEventListener("change",async e=>{
 });
 /* ---------- PIN lock (SHA-256 via crypto.subtle) ---------- */
 async function hashPIN(pin,salt){
+  if(!(window.crypto&&crypto.subtle))
+    throw new Error("تشفير المتصفح (crypto.subtle) غير متاح في هذا السياق — افتح ميزان عبر HTTPS (رابط GitHub Pages) لتفعيل قفل PIN");
   const data=new TextEncoder().encode(salt+":"+pin);
   const digest=await crypto.subtle.digest("SHA-256",data);
   return [...new Uint8Array(digest)].map(b=>b.toString(16).padStart(2,"0")).join("");
@@ -2797,15 +2861,29 @@ function showLock(){
     b.onclick=async()=>{
       if(k==="⌫")pinEntry=pinEntry.slice(0,-1);
       else if(k==="✓"){
-        const h=await hashPIN(pinEntry,S.settings.pinSalt||"");
-        if(h===S.settings.pinHash){$("#lockScreen").classList.remove("open");pinEntry=""}
-        else{$("#pinErr").textContent="PIN غير صحيح";pinEntry=""}
+        try{
+          const h=await hashPIN(pinEntry,S.settings.pinSalt||"");
+          if(h===S.settings.pinHash){$("#lockScreen").classList.remove("open");pinEntry=""}
+          else{$("#pinErr").textContent="PIN غير صحيح — حاول مرة أخرى";pinEntry=""}
+        }catch(err){
+          $("#pinErr").textContent="تعذّر التحقق من PIN: "+(err.message||err)+" بياناتك محفوظة ولم تُمسّ.";
+          pinEntry="";
+        }
       }else if(pinEntry.length<8)pinEntry+=k;
       $("#pinDots").textContent="●".repeat(pinEntry.length);
     };
     pad.appendChild(b);
   }
   $("#lockScreen").classList.add("open");
+}
+function showPinUnavailableWarning(){
+  if(document.getElementById("pinWarn"))return;
+  const d=document.createElement("div");d.id="pinWarn";d.setAttribute("role","alert");
+  d.style.cssText="position:fixed;top:14px;inset-inline:14px;z-index:95;background:#7c241a;color:#fff;border-radius:14px;padding:14px 18px;line-height:1.9;box-shadow:0 12px 30px rgba(0,0,0,.3);max-width:640px;margin:0 auto";
+  d.innerHTML="⚠ قفل PIN مفعّل لكن تشفير المتصفح غير متاح في هذا السياق، ففُتح التطبيق دون قفل. افتح ميزان عبر رابط HTTPS (GitHub Pages) ليعمل القفل. بياناتك محفوظة ولم تُمسّ. "+
+    '<button type="button" style="background:#fff;color:#7c241a;border:0;border-radius:9px;padding:4px 14px;font-weight:700;cursor:pointer">حسناً</button>';
+  d.querySelector("button").onclick=()=>d.remove();
+  document.body.appendChild(d);
 }
 /* ---------- action binding ---------- */
 function bindView(){
@@ -2952,17 +3030,18 @@ $("#baseCurrencySel").onchange=async e=>{
     if(created)toast("وُلدت "+created+" عملية متكررة مستحقة");
     if(S.settings.pinHash){
       if(window.crypto&&crypto.subtle)showLock();
-      else toast("قفل PIN مفعّل لكن التشفير غير متاح في هذا السياق (file://) — افتح عبر HTTPS لتفعيل القفل",true);
+      else showPinUnavailableWarning();
     }
+    if(window.__mizanBootDone)window.__mizanBootDone();
   }catch(err){
     document.getElementById("view").innerHTML='<div class="card"><div class="empty">'+
       '<span class="big">⚠</span>تعذّر فتح قاعدة البيانات المحلية: '+esc(err.message||err)+
-      "<br>جرّب متصفحاً حديثاً (Chrome) وتأكد أن التصفح الخاص غير مفعّل.</div></div>";
+      '<br>جرّب متصفحاً حديثاً (Chrome) وتأكد أن التصفح الخاص غير مفعّل.'+
+      '<br><button class="btn" style="margin-top:14px" onclick="location.reload()">إعادة المحاولة</button></div></div>';
+    if(window.__mizanBootDone)window.__mizanBootDone();
   }
-  /* PWA: register service worker only when hosted over http(s) */
-  if("serviceWorker" in navigator&&/^https?:$/.test(location.protocol)){
-    navigator.serviceWorker.register("sw.js").catch(()=>{});
-  }
+  /* Service worker registration + auto-update live in the early script
+     before the main app script, so updates apply even if boot fails. */
 })();
 </script>
 </body>
