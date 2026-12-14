@@ -72,6 +72,15 @@ th{color:var(--muted);font-size:13px;font-weight:700;white-space:nowrap}
 .progress{height:10px;background:var(--surface2);border-radius:99px;overflow:hidden;margin:8px 0}
 .progress>i{display:block;height:100%;background:var(--green2);border-radius:99px;transition:width .4s}
 .progress.over>i{background:var(--red)}
+.donut-row{display:flex;align-items:center;gap:16px;margin:14px 0 8px}
+.donut-row .donut-text{flex:1;min-width:0;line-height:1.8}
+.donut{flex:0 0 auto;position:relative}
+.donut svg{display:block;transform:rotate(-90deg)}
+.donut circle{transition:stroke-dashoffset .5s ease}
+.donut .donut-center{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;line-height:1.15;pointer-events:none}
+.donut .donut-pct{font-weight:800;font-variant-numeric:tabular-nums;direction:ltr}
+.donut .donut-label{color:var(--muted);font-weight:600}
+@media(max-width:640px){.donut-row{gap:12px}}
 .row-between{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
 .muted{color:var(--muted)} .small{font-size:13px}
 .toolbar{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px}
@@ -609,6 +618,31 @@ const catById=id=>S.categories.find(c=>c.id===id);
 const assetById=id=>S.assets.find(a=>a.id===id);
 const debtById=id=>S.debts.find(d=>d.id===id);
 function money(minor,currency){return '<span class="num">'+esc(fmtMoney(minor,currency))+"</span>"}
+/* Circular (donut) progress: pct is the real computed percentage shown in the
+   centre; the arc itself is clamped to 0-100 so over-100% (e.g. a budget)
+   still renders as a full ring while the number stays truthful. */
+function donutPct(pct,label,size,over,print){
+  const shown=Math.round(Number(pct)||0);
+  const clamped=Math.max(0,Math.min(100,shown));
+  const sz=size||104,stroke=Math.max(8,Math.round(sz*0.11));
+  const r=(sz-stroke)/2,c=2*Math.PI*r,offset=c-(c*clamped/100);
+  const track=print?"#eef4f0":"var(--surface2)";
+  const arc=over?(print?"#c0392b":"var(--red)"):(print?"#0e8a63":"var(--green2)");
+  const pc=print?"-webkit-print-color-adjust:exact;print-color-adjust:exact;":"";
+  return '<div class="donut" role="img" aria-label="'+esc(label||"النسبة")+" "+shown+'%" '+
+    'style="width:'+sz+"px;height:"+sz+'px">'+
+    '<svg width="'+sz+'" height="'+sz+'" viewBox="0 0 '+sz+" "+sz+'" aria-hidden="true">'+
+    '<circle cx="'+(sz/2)+'" cy="'+(sz/2)+'" r="'+r.toFixed(2)+'" fill="none" stroke="'+track+
+    '" stroke-width="'+stroke+'" style="'+pc+'"/>'+
+    (clamped>0?'<circle cx="'+(sz/2)+'" cy="'+(sz/2)+'" r="'+r.toFixed(2)+
+      '" fill="none" stroke="'+arc+'" stroke-width="'+stroke+'" stroke-linecap="round" '+
+      'stroke-dasharray="'+c.toFixed(2)+'" stroke-dashoffset="'+offset.toFixed(2)+
+      '" style="'+pc+'"/>':"")+"</svg>"+
+    '<div class="donut-center"><span class="donut-pct" style="font-size:'+
+    Math.round(sz*0.24)+'px">'+shown+'%</span>'+
+    (label?'<span class="donut-label" style="font-size:'+Math.round(sz*0.115)+
+      'px'+(print?";color:#5d6f66":"")+'">'+esc(label)+"</span>":"")+"</div></div>";
+}
 let toastTimer=null;
 function toast(msg,isErr){
   const t=$("#toast");t.textContent=msg;t.className="toast show"+(isErr?" err":"");
@@ -976,10 +1010,12 @@ function viewAssets(){
       (liab?"<tr><td>المتبقي (التزام)</td><td class='neg'>"+money(liab,a.currency)+"</td></tr>":"")+
       (a.seller?"<tr><td>البائع</td><td>"+esc(a.seller)+"</td></tr>":"")+
       (a.purchaseDate?"<tr><td>تاريخ الشراء</td><td>"+esc(a.purchaseDate)+"</td></tr>":"")+"</table>"+
-      (flex&&liab>=0?'<div class="progress"><i style="width:'+settledPct+'%"></i></div>'+
-        '<div class="small muted">سُدد '+settledPct+'% من قيمة الشراء — دون جدول أو مواعيد استحقاق'+
-        (a.flexibleTargetDate?" — هدف الإنهاء "+esc(a.flexibleTargetDate)+" (غير ملزم)":"")+
-        (a.flexibleMonthlyMinor?" — متوقع شهرياً نحو "+esc(fmtMoney(a.flexibleMonthlyMinor,a.currency))+" (غير ملزم)":"")+"</div>":"")+
+      (a.method==="installments"&&liab>=0?'<div class="donut-row">'+donutPct(settledPct,"سُدد",104)+
+        '<div class="donut-text small muted">سُدد '+settledPct+'% من قيمة الشراء'+
+        (flex?" — دون جدول أو مواعيد استحقاق"+
+          (a.flexibleTargetDate?" — هدف الإنهاء "+esc(a.flexibleTargetDate)+" (غير ملزم)":"")+
+          (a.flexibleMonthlyMinor?" — متوقع شهرياً نحو "+esc(fmtMoney(a.flexibleMonthlyMinor,a.currency))+" (غير ملزم)":"")
+          :" — أقساط ثابتة بجدول")+"</div></div>":"")+
       (a.notes?'<p class="muted small">'+esc(a.notes)+"</p>":"")+
       (vals.length?'<p class="small muted">سجل التقييم: '+vals.slice(0,5).map(v=>
         esc(v.date)+": "+esc(fmtMoney(v.valueMinor,a.currency))).join(" ← ")+"</p>":"")+
@@ -1006,12 +1042,12 @@ function flexibleCard(a){
     esc(a.name)+'</h3><span class="badge amber">دفعات مرنة — حسب المتوفر</span></div>'+
     '<div class="kpi"><div class="value neg">'+esc(fmtMoney(rem,a.currency))+'</div>'+
     '<div class="hint">المتبقي — دون جدول، دون مواعيد استحقاق، دون تنبيهات تأخير</div></div>'+
-    '<div class="progress"><i style="width:'+pct+'%"></i></div>'+
-    '<div class="small muted">سُدد '+pct+'% — المدفوع '+esc(fmtMoney(paid,a.currency))+
+    '<div class="donut-row">'+donutPct(pct,"سُدد",112)+
+    '<div class="donut-text small muted">سُدد '+pct+'% — المدفوع '+esc(fmtMoney(paid,a.currency))+
     (assetOpeningPaid(a)?' (منه مدفوع سابقاً قبل التسجيل '+esc(fmtMoney(assetOpeningPaid(a),a.currency))+')':"")+
     ' من قيمة الشراء '+esc(fmtMoney(a.purchasePriceMinor,a.currency))+
     (a.flexibleTargetDate?" — هدف الإنهاء "+esc(a.flexibleTargetDate)+" (غير ملزم)":"")+
-    (a.flexibleMonthlyMinor?" — متوقع شهرياً نحو "+esc(fmtMoney(a.flexibleMonthlyMinor,a.currency))+" (غير ملزم، للتخطيط فقط)":"")+"</div>"+
+    (a.flexibleMonthlyMinor?" — متوقع شهرياً نحو "+esc(fmtMoney(a.flexibleMonthlyMinor,a.currency))+" (غير ملزم، للتخطيط فقط)":"")+"</div></div>"+
     '<p class="small" style="color:var(--amber)">⚠ تنبيه ازدواج: إن كان نفس هذا الالتزام مسجلاً أيضاً في «الديون والمستحقات» فاحتفظ بسجل واحد فقط، وإلا سيُحتسب الالتزام مرتين في صافي ثروتك. الموصى به إبقاء هذا السجل المرتبط بالأصل لأنه مربوط بقيمة العقار، وحذف/تصفير سجل الدين المكرر بعد التأكد — لن يُحذف أي شيء تلقائياً.</p>'+
     (history.length?'<div style="margin-top:8px"><b class="small">سجل الدفعات</b>'+
       history.map(t=>'<div class="list-item"><span>'+esc(t.date)+" — "+
@@ -1062,9 +1098,15 @@ function viewInstallments(){
             (rem>0?'<button class="btn small" data-act="pay-installment" data-id="'+inst.id+'">سداد</button>':"")+
             "</td></tr>";
         }).join("");
+      const paidAll=assetPaid(S,a);
+      const pctAll=a.purchasePriceMinor?Math.min(100,Math.round(paidAll/a.purchasePriceMinor*100)):100;
       return '<div class="card" style="margin-bottom:16px"><div class="row-between"><h3 style="margin:0">'+
         esc(a.name)+'</h3><span class="muted">المتبقي: <b class="neg">'+
         esc(fmtMoney(assetLiability(S,a),a.currency))+"</b></span></div>"+
+        '<div class="donut-row">'+donutPct(pctAll,"سُدد",88)+
+        '<div class="donut-text small muted">سُدد '+pctAll+'% — المدفوع '+
+        esc(fmtMoney(paidAll,a.currency))+' من قيمة الشراء '+
+        esc(fmtMoney(a.purchasePriceMinor,a.currency))+"</div></div>"+
         '<div style="overflow:auto"><table><tr><th>#</th><th>الاستحقاق</th><th>القسط</th><th>المدفوع</th><th>المتبقي</th><th>الحالة</th><th></th></tr>'+
         rows+"</table></div>"+
         '<div class="item-actions" style="margin-top:12px">'+
@@ -1093,8 +1135,8 @@ function viewDebts(){
       '<div class="kpi"><div class="value">'+esc(fmtMoney(rem,d.currency))+"</div>"+
       '<div class="hint">المتبقي من '+esc(fmtMoney(d.principalMinor,d.currency))+
       (d.dueDate?" — استحقاق "+esc(d.dueDate):"")+"</div></div>"+
-      '<div class="progress"><i style="width:'+Math.min(100,pct)+'%"></i></div>'+
-      '<div class="small muted">سُدد '+pct+"% ("+esc(fmtMoney(paid,d.currency))+")</div>"+
+      '<div class="donut-row">'+donutPct(pct,"سُدد",88)+
+      '<div class="donut-text small muted">سُدد '+pct+"% ("+esc(fmtMoney(paid,d.currency))+")</div></div>"+
       (d.notes?'<p class="muted small">'+esc(d.notes)+"</p>":"")+
       (history.length?'<div style="margin-top:8px">'+history.map(t=>
         '<div class="list-item"><span>'+esc(t.date)+" — "+TX_LABELS[t.type]+
@@ -1117,10 +1159,10 @@ function viewBudgets(){
     const name=b.categoryId?((catById(b.categoryId)||{}).name||"تصنيف"):"الإنفاق الشهري كاملاً";
     return '<div class="list-item"><div style="flex:1;min-width:240px"><b>'+esc(name)+"</b> "+
       '<span class="muted small">'+esc(b.month||monthOf(todayISO()))+"</span>"+
-      '<div class="progress'+(pct>100?" over":"")+'"><i style="width:'+Math.min(100,pct)+'%"></i></div>'+
-      '<span class="small '+(pct>100?"neg":"muted")+'">'+esc(fmtMoney(spent,b.currency))+" من "+
+      '<div class="donut-row" style="margin:8px 0 2px">'+donutPct(pct,"أُنفق",64,pct>100)+
+      '<span class="donut-text small '+(pct>100?"neg":"muted")+'">'+esc(fmtMoney(spent,b.currency))+" من "+
       esc(fmtMoney(b.amountMinor,b.currency))+" ("+pct+"%)"+
-      (pct>100?" — تم التجاوز ⚠":"")+"</span></div>"+
+      (pct>100?" — تم التجاوز ⚠":"")+"</span></div></div>"+
       '<span class="item-actions"><button class="btn small ghost" data-act="edit-budget" data-id="'+b.id+'">تعديل</button>'+
       '<button class="btn small ghost" data-act="del-budget" data-id="'+b.id+'">حذف</button></span></div>';
   }).join("")+"</div>";
@@ -1130,9 +1172,9 @@ function viewBudgets(){
     const pct=g.targetMinor?Math.round((g.savedMinor||0)/g.targetMinor*100):0;
     return '<div class="list-item"><div style="flex:1;min-width:240px"><b>'+esc(g.name)+"</b> "+
       (g.targetDate?'<span class="muted small">حتى '+esc(g.targetDate)+"</span>":"")+
-      '<div class="progress"><i style="width:'+Math.min(100,pct)+'%"></i></div>'+
-      '<span class="small muted">'+esc(fmtMoney(g.savedMinor||0,g.currency))+" من "+
-      esc(fmtMoney(g.targetMinor,g.currency))+" ("+pct+"%)</span></div>"+
+      '<div class="donut-row" style="margin:8px 0 2px">'+donutPct(pct,"تحقق",64)+
+      '<span class="donut-text small muted">'+esc(fmtMoney(g.savedMinor||0,g.currency))+" من "+
+      esc(fmtMoney(g.targetMinor,g.currency))+" ("+pct+"%)</span></div></div>"+
       '<span class="item-actions"><button class="btn small" data-act="contribute-goal" data-id="'+g.id+'">إضافة مبلغ</button>'+
       '<button class="btn small ghost" data-act="edit-goal" data-id="'+g.id+'">تعديل</button>'+
       '<button class="btn small ghost" data-act="del-goal" data-id="'+g.id+'">حذف</button></span></div>';
@@ -1359,13 +1401,13 @@ function buildAssetReportHTML(a){
   html+='<section class="report-section"><h2>ملخص السداد</h2><div class="report-grid">'+
     kpiR("إجمالي المدفوع",d.paid)+kpiR("المتبقي (التزام)",d.rem)+
     '<div class="report-kpi"><div class="label">نسبة السداد</div><div class="value">'+d.pct+"%</div></div></div>"+
-    '<div class="progress" style="background:#eef4f0"><i style="width:'+d.pct+'%;background:#0e8a63;-webkit-print-color-adjust:exact;print-color-adjust:exact"></i></div>'+
-    '<div class="report-note" style="color:#5d6f66">المدفوع = مدفوع سابقاً قبل التسجيل '+
+    '<div class="donut-row" style="margin:10px 0 4px">'+donutPct(d.pct,"سُدد",120,false,true)+
+    '<div class="donut-text report-note" style="color:#5d6f66;margin-top:0">المدفوع = مدفوع سابقاً قبل التسجيل '+
     esc(fmtMoney(d.opening,a.currency))+
     (d.openingEntries.length?" (مفصّل منه "+esc(fmtMoney(d.openingDetailSum,a.currency))+
       " في "+d.openingEntries.length+" دفعة سابقة)":"")+
     " + دفعات مسجلة في التطبيق "+
-    esc(fmtMoney(d.paid-d.opening,a.currency))+".</div></section>";
+    esc(fmtMoney(d.paid-d.opening,a.currency))+".</div></div></section>";
   const rows=[];
   if(d.openingEntries.length){
     for(const e of d.openingEntries)
