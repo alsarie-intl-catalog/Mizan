@@ -4,7 +4,7 @@
    the next open instead of serving a stale cached page. Static assets
    stay cache-first with a background refresh. sw.js itself is never
    cached or intercepted, so worker updates can never get stuck. */
-const CACHE = "mizan-v12";
+const CACHE = "mizan-v13";
 const ASSETS = ["./", "./index.html", "./manifest.webmanifest", "./icon.svg", "./icon-192.png", "./icon-512.png"];
 const NAV_TIMEOUT_MS = 4000;
 
