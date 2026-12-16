@@ -1096,16 +1096,33 @@ function viewAssets(){
   }).join("")+"</div>";
   return html;
 }
+let autoSarRate=null,autoSarRateDate="",autoSarFetchStarted=false;
+function ensureAutoSarRate(){
+  if(autoSarFetchStarted)return;autoSarFetchStarted=true;
+  try{const c=JSON.parse(localStorage.getItem("mizan-auto-sar-rate")||"null");
+    if(c&&c.rate>0){autoSarRate=c.rate;autoSarRateDate=c.date||""}
+    if(c&&Date.now()-c.ts<12*3600*1000)return;}catch(e){}
+  fetch("https://open.er-api.com/v6/latest/SAR").then(r=>r.json()).then(d=>{
+    const rate=d&&d.rates&&Number(d.rates.EGP);
+    if(rate>0){autoSarRate=rate;autoSarRateDate=(d.time_last_update_utc||"").slice(0,16);
+      try{localStorage.setItem("mizan-auto-sar-rate",JSON.stringify({rate:rate,date:autoSarRateDate,ts:Date.now()}))}catch(e){}
+      render();}
+  }).catch(()=>{});
+}
 function sarEquivalentBlock(a,rem){
   if(a.currency!=="EGP")return "";
-  const rate=Number(a.sarRateEgpPerSar)||0;
+  ensureAutoSarRate();
+  const manual=Number(a.sarRateEgpPerSar)||0;
+  const rate=manual>0?manual:(autoSarRate||0);
+  const src=manual>0?"بسعرك اليدوي":"بسعر تلقائي محدّث"+(autoSarRateDate?" ("+autoSarRateDate+")":"");
   const shown=rate>0?'<div class="kpi"><div class="value">'+esc(fmtMoney(Math.round(rem/rate),"SAR"))+'</div>'+
-    '<div class="hint">المتبقي بما يعادل الريال بسعرك اليدوي '+esc(String(rate))+' جنيه لكل ريال — عرض اختياري للتخطيط فقط</div></div>':"";
+    '<div class="hint">المتبقي بما يعادل الريال '+src+' '+esc(rate.toFixed(4))+' جنيه لكل ريال — عرض للتخطيط فقط وليس سعر تنفيذ</div></div>'
+    :'<div class="hint">جارٍ جلب سعر الصرف التلقائي…</div>';
   return '<div style="margin-top:12px;border-top:1px solid var(--border);padding-top:12px">'+shown+
-    '<label class="small muted">سعر الصرف اليدوي (جنيه لكل ريال) — اختياري</label>'+
-    '<div class="item-actions" style="margin-top:6px"><input id="sar-rate-'+a.id+'" type="number" step="0.0001" min="0" inputmode="decimal" placeholder="مثال: أدخل سعرك" value="'+(rate>0?esc(String(rate)):"")+'" style="max-width:180px">'+
+    '<label class="small muted">سعر يدوي اختياري (جنيه لكل ريال) — اتركه فارغاً للتحديث التلقائي</label>'+
+    '<div class="item-actions" style="margin-top:6px"><input id="sar-rate-'+a.id+'" type="number" step="0.0001" min="0" inputmode="decimal" placeholder="تلقائي" value="'+(manual>0?esc(String(manual)):"")+'" style="max-width:180px">'+
     '<button class="btn small ghost" data-act="save-sar-rate" data-id="'+a.id+'">حفظ السعر</button></div>'+
-    '<div class="hint" style="margin-top:6px">سعر استرشادي 15 ديسمبر 2026: 14.45/14.49 جنيه للريال — مرجع فقط وليس سعر تنفيذ، ولا يُطبق تلقائياً. أدخل سعرك اليدوي لتفعيل عرض المتبقي بالريال، واتركه فارغاً لإخفائه.</div></div>';
+    '<div class="hint" style="margin-top:6px">السعر التلقائي يتحدث يومياً من مصدر مجاني، وهو مرجع للتخطيط فقط وليس سعر تنفيذ. إدخال سعر يدوي يلغي التلقائي، ومسحه يعيده.</div></div>';
 }
 function flexibleCard(a){
   const rem=assetLiability(S,a),paid=assetPaid(S,a);
@@ -2924,7 +2941,7 @@ async function handleAction(act,id,btn){
     case "save-sar-rate":{const a=assetById(id);const inp=document.getElementById("sar-rate-"+id);
       const v=inp?Number(normalizeNum(inp.value)||0):0;
       if(v>0)a.sarRateEgpPerSar=v;else delete a.sarRateEgpPerSar;
-      await save();render();toast(v>0?"تم حفظ سعر الصرف اليدوي":"تم إخفاء عرض الريال");return}
+      await save();render();toast(v>0?"تم حفظ سعر الصرف اليدوي":"تمت العودة للسعر التلقائي");return}
     case "edit-flexible-payment":{const t=S.transactions.find(x=>x.id===id);
       return dlgFlexiblePayment(assetById(t.assetId),t)}
     case "del-flexible-payment":return remove("transactions",t=>t.id===id,
