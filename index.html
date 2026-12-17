@@ -124,8 +124,8 @@ label.field>span{display:block;font-size:13.5px;font-weight:700;margin-bottom:5p
   .sidebar{display:none}
   .main{padding:18px 15px 130px}
   .topbar h2{font-size:23px}
-  .bottomnav{display:flex;position:fixed;bottom:0;left:0;right:0;z-index:55;background:var(--surface);border-top:1px solid var(--line);overflow-x:auto;padding:7px 6px calc(7px + env(safe-area-inset-bottom))}
-  .bottomnav button{flex:1 0 auto;border:0;background:transparent;padding:7px 10px;border-radius:11px;cursor:pointer;color:var(--muted);font-size:12px;font-weight:700}
+  .bottomnav{display:flex;position:fixed;bottom:0;left:0;right:0;z-index:55;background:var(--surface);border-top:1px solid var(--line);overflow:hidden;padding:7px 4px calc(7px + env(safe-area-inset-bottom))}
+  .bottomnav button{flex:1 1 0;min-width:0;white-space:nowrap;border:0;background:transparent;padding:7px 2px;border-radius:11px;cursor:pointer;color:var(--muted);font-size:11.5px;font-weight:700}
   .bottomnav button .ic{display:block;font-size:20px}
   .bottomnav button.active{color:var(--green);background:var(--green-soft)}
   .fab{bottom:86px}
@@ -882,9 +882,8 @@ function donutChart(parts){
 const VIEWS=[
   {id:"dashboard",icon:"🏠",label:"الرئيسية",sub:"صافي ثروتك وتدفقاتك في نظرة واحدة"},
   {id:"accounts",icon:"🏦",label:"الحسابات",sub:"بنكية ونقدية ومحافظ وادخار"},
-  {id:"assets",icon:"🏠",label:"الأصول والعقارات",sub:"ممتلكاتك وقيمتها الحالية"},
-  {id:"installments",icon:"📅",label:"الأقساط والدفعات",sub:"أقساط ثابتة بجدول، ودفعات مرنة حسب المتوفر"},
-  {id:"debts",icon:"🤝",label:"الديون والمستحقات",sub:"لك وعليك، بدفعات جزئية"},
+  {id:"assets",icon:"🏠",label:"الأصول",sub:"ممتلكاتك وأقساطها ودفعاتها"},
+  {id:"debts",icon:"🤝",label:"الديون",sub:"لك وعليك، بدفعات جزئية"},
   {id:"settings",icon:"⚙️",label:"الإعدادات",sub:"العملات والنسخ الاحتياطي والأمان"}
 ];
 function renderNav(){
@@ -905,7 +904,7 @@ function render(){
   document.documentElement.dataset.theme=S.settings.theme==="dark"?"dark":"light";
   renderNav();
   const fn={dashboard:viewDashboard,accounts:viewAccounts,transactions:viewTransactions,
-    assets:viewAssets,installments:viewInstallments,debts:viewDebts,budgets:viewBudgets,
+    assets:()=>viewAssets()+viewInstallments(),installments:()=>viewAssets()+viewInstallments(),debts:viewDebts,budgets:viewBudgets,
     reports:viewReports,settings:viewSettings}[currentView];
   $("#view").innerHTML=fn();
   bindView();
