@@ -891,11 +891,9 @@ function donutChart(parts){
 const VIEWS=[
   {id:"dashboard",icon:"🏠",label:"الرئيسية",sub:"صافي ثروتك وتدفقاتك في نظرة واحدة"},
   {id:"accounts",icon:"🏦",label:"الحسابات",sub:"بنكية ونقدية ومحافظ وادخار"},
-  {id:"transactions",icon:"🧾",label:"العمليات",sub:"دخل ومصروفات وتحويلات"},
   {id:"assets",icon:"🏠",label:"الأصول والعقارات",sub:"ممتلكاتك وقيمتها الحالية"},
   {id:"installments",icon:"📅",label:"الأقساط والدفعات",sub:"أقساط ثابتة بجدول، ودفعات مرنة حسب المتوفر"},
   {id:"debts",icon:"🤝",label:"الديون والمستحقات",sub:"لك وعليك، بدفعات جزئية"},
-  {id:"budgets",icon:"🎯",label:"الميزانيات والأهداف",sub:"حدود إنفاق وأهداف ادخار"},
   {id:"reports",icon:"📊",label:"التقارير",sub:"تقارير وتصدير CSV وطباعة PDF"},
   {id:"settings",icon:"⚙️",label:"الإعدادات",sub:"العملات والنسخ الاحتياطي والأمان"}
 ];
@@ -906,7 +904,7 @@ function renderNav(){
   $("#bottomNav").innerHTML=VIEWS.map(v=>'<button class="'+(currentView===v.id?"active":"")+
     '" data-view="'+v.id+'"><span class="ic">'+v.icon+"</span>"+v.label+"</button>").join("");
   document.querySelectorAll("[data-view]").forEach(b=>b.onclick=()=>{currentView=b.dataset.view;render()});
-  const v=VIEWS.find(x=>x.id===currentView);
+  let v=VIEWS.find(x=>x.id===currentView);if(!v){currentView="dashboard";v=VIEWS[0]}
   $("#viewTitle").textContent=v.label;$("#viewSub").textContent=v.sub;
   const sel=$("#baseCurrencySel");
   sel.innerHTML=S.currencies.map(c=>'<option value="'+esc(c.code)+'"'+
