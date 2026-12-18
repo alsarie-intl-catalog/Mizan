@@ -551,6 +551,40 @@ function convertAssetToFixed(state,asset,count,firstDueISO,stepMonths){
   return remaining;
 }
 /* graceful migration: old records get defaults, nothing is dropped */
+function nextMonthlyDueISO(today,dueDay){
+  const day=Math.min(28,Math.max(1,Number(dueDay)||1));
+  const y=Number(today.slice(0,4)),m=Number(today.slice(5,7)),d=Number(today.slice(8,10));
+  if(d<=day)return y+"-"+String(m).padStart(2,"0")+"-"+String(day).padStart(2,"0");
+  const nm=m===12?1:m+1,ny=m===12?y+1:y;
+  return ny+"-"+String(nm).padStart(2,"0")+"-"+String(day).padStart(2,"0");
+}
+function advanceMonthlyDueISO(iso,dueDay){
+  const day=Math.min(28,Math.max(1,Number(dueDay)||1));
+  let y=Number(iso.slice(0,4)),m=Number(iso.slice(5,7))+1;
+  if(m>12){m=1;y++}
+  return y+"-"+String(m).padStart(2,"0")+"-"+String(day).padStart(2,"0");
+}
+function specialIncomeStatus(r,today){
+  if(!r.active)return{key:"paused",label:"موقوف"};
+  if(r.nextDate<today)return{key:"overdue",label:"متأخر — كان مستحقاً "+r.nextDate};
+  if(r.nextDate===today)return{key:"due",label:"مستحق اليوم"};
+  return{key:"upcoming",label:"الاستحقاق القادم "+r.nextDate};
+}
+function recordSpecialIncomeReceipt(state,r,accountId,date,amountMinor){
+  const period=(r.nextDate||"").slice(0,7);
+  if(state.transactions.some(t=>t.recurringId===r.id&&t.recurringPeriod===period))
+    throw new Error("استلام هذا الشهر مسجل بالفعل");
+  const acc=state.accounts.find(a=>a.id===accountId);
+  if(!acc)throw new Error("اختر حساباً");
+  if(acc.currency!==r.currency)throw new Error("اختر حساباً بعملة "+r.currency);
+  const tx={id:uid(),type:"income",date:date||r.nextDate,amountMinor:Math.abs(amountMinor||r.amountMinor),
+    currency:r.currency,accountId:accountId,categoryId:r.categoryId||"",
+    description:r.description,notes:"دخل خاص متكرر — استحقاق "+r.nextDate,
+    recurringId:r.id,recurringPeriod:period,createdAt:Date.now()};
+  state.transactions.push(tx);
+  r.nextDate=advanceMonthlyDueISO(r.nextDate,r.dueDay);
+  return tx;
+}
 function migrateState(state){
   if(!state||typeof state!=="object")return state;
   for(const k of ["accounts","transactions","assets","installments","debts","budgets","goals","recurring","rates","categories","currencies"])
@@ -572,6 +606,18 @@ function migrateState(state){
   for(const d of state.debts){if(d.contact==null)d.contact="";if(d.reminderDays==null)d.reminderDays=3}
   if(!state.settings||typeof state.settings!=="object")state.settings={baseCurrency:"EGP",theme:"light",pinHash:null,pinSalt:null};
   if(state.settings.lastBackupAt===undefined)state.settings.lastBackupAt=null;
+  /* One-time seed requested by the owner: special monthly rent income.
+     Flag prevents re-adding after edit/delete; past receipts are kept. */
+  if(!state.settings.seededMahwarRentV1){
+    if(!state.recurring.some(r=>r.seedKey==="mahwar-rent-v1")){
+      const cat=state.categories.find(c=>c.type==="income"&&c.name==="دخل إضافي");
+      state.recurring.push({id:uid(),seedKey:"mahwar-rent-v1",special:true,manualReceipt:true,
+        type:"income",description:"إيجار محل طريق المحور",amountMinor:3000000,currency:"EGP",
+        categoryId:cat?cat.id:"",frequency:"monthly",dueDay:1,
+        nextDate:nextMonthlyDueISO(todayISO(),1),active:true});
+    }
+    state.settings.seededMahwarRentV1=true;
+  }
   return state;
 }
 function debtPaid(state,debtId){
@@ -691,8 +737,9 @@ function idbSet(key,value){
 async function save(){await idbSet(STATE_KEY,JSON.parse(JSON.stringify(S)))}
 async function loadState(){
   const saved=await idbGet(STATE_KEY);
+  const hadSeed=!!(saved&&saved.settings&&saved.settings.seededMahwarRentV1);
   S=migrateState(saved&&saved.version?Object.assign(defaultState(),saved):defaultState());
-  if(!saved)await save();
+  if(!saved||!hadSeed)await save();
 }
 /* ---------- small UI helpers ---------- */
 const $=sel=>document.querySelector(sel);
@@ -802,8 +849,13 @@ function alerts(){
       esc(b.categoryId?(catById(b.categoryId)||{}).name||"تصنيف":"الشهر كاملاً")+
       ": "+fmtMoney(spent,b.currency)+" من "+fmtMoney(b.amountMinor,b.currency)});
   }
-  for(const r of S.recurring)if(r.active&&r.nextDate<=addDaysISO(today,7))
-    out.push({icon:"🔁",text:"عملية متكررة قريبة: "+esc(r.description||"")+" — "+r.nextDate});
+  for(const r of S.recurring)if(r.active&&r.nextDate<=addDaysISO(today,7)){
+    if(r.manualReceipt){
+      const overdue=r.nextDate<today;
+      out.push({icon:overdue?"🔴":"🟢",text:(overdue?"دخل خاص متأخر: ":"دخل خاص مستحق: ")+
+        esc(r.description||"")+" — "+fmtMoney(r.amountMinor,r.currency)+" — "+r.nextDate});
+    }else out.push({icon:"🔁",text:"عملية متكررة قريبة: "+esc(r.description||"")+" — "+r.nextDate});
+  }
   return out;
 }
 function budgetSpent(b){
@@ -820,7 +872,7 @@ function budgetSpent(b){
 function runRecurring(){
   const today=todayISO();let created=0;
   for(const r of S.recurring){
-    if(!r.active)continue;
+    if(!r.active||r.manualReceipt)continue;
     let guard=0;
     while(r.nextDate<=today&&guard<120){
       const acc=accById(r.accountId);if(!acc)break;
@@ -978,6 +1030,19 @@ function viewDashboard(){
   if(rows)html+='<div class="card" style="margin-top:16px"><h3>الثروة حسب العملة (دون تحويل)</h3>'+
     '<div style="overflow:auto"><table><tr><th>العملة</th><th>حسابات</th><th>أصول</th><th>مستحقات</th><th>التزامات</th><th>الصافي</th></tr>'+
     rows+"</table></div></div>";
+  const specials=S.recurring.filter(r=>r.manualReceipt);
+  if(specials.length){
+    html+='<div class="card" style="margin-top:16px"><h3>💰 دخل خاص متكرر</h3>'+
+      specials.map(r=>{const st=specialIncomeStatus(r,today);
+        return '<div class="list-item"><span><b>'+esc(r.description)+"</b>"+
+        ' <span class="muted small">'+esc(fmtMoney(r.amountMinor,r.currency))+
+        " — يستحق يوم "+(r.dueDay||1)+" من كل شهر — "+esc(st.label)+"</span></span>"+
+        '<span class="item-actions">'+
+        (r.active?'<button class="btn small" data-act="receive-special" data-id="'+r.id+'">تسجيل الاستلام</button>':"")+
+        '<button class="btn small ghost" data-act="edit-special" data-id="'+r.id+'">تعديل</button>'+
+        '<button class="btn small ghost" data-act="toggle-recurring" data-id="'+r.id+'">'+(r.active?"إيقاف":"تفعيل")+"</button>"+
+        '<button class="btn small ghost" data-act="del-recurring" data-id="'+r.id+'">حذف</button></span></div>'}).join("")+"</div>";
+  }
   if(flexibleAssets.length){
     html+='<div class="card" style="margin-top:16px"><h3>دفعات مرنة — بدون جدول أو استحقاق</h3>'+
       flexibleAssets.map(a=>'<div class="list-item"><span><b>'+esc(a.name)+"</b>"+
@@ -1052,10 +1117,12 @@ function viewTransactions(){
   if(S.recurring.length){
     html+='<div class="card" style="margin-bottom:16px"><h3>العمليات المتكررة</h3>'+
       S.recurring.map(r=>{const acc=accById(r.accountId);return '<div class="list-item"><span>'+
-        (r.type==="income"?"دخل":"مصروف")+": "+esc(r.description||"")+" — "+
-        money(r.amountMinor,acc?acc.currency:"")+' <span class="muted small">('+
+        (r.manualReceipt?"دخل خاص":r.type==="income"?"دخل":"مصروف")+": "+esc(r.description||"")+" — "+
+        money(r.amountMinor,r.manualReceipt?r.currency:(acc?acc.currency:""))+' <span class="muted small">('+
         (r.frequency==="weekly"?"أسبوعي":"شهري")+"، التالية "+r.nextDate+
         (r.active?"":"، موقوفة")+')</span></span><span class="item-actions">'+
+        (r.manualReceipt&&r.active?'<button class="btn small" data-act="receive-special" data-id="'+r.id+'">تسجيل الاستلام</button>':"")+
+        (r.manualReceipt?'<button class="btn small ghost" data-act="edit-special" data-id="'+r.id+'">تعديل</button>':"")+
         '<button class="btn small ghost" data-act="toggle-recurring" data-id="'+r.id+'">'+(r.active?"إيقاف":"تفعيل")+"</button>"+
         '<button class="btn small ghost" data-act="del-recurring" data-id="'+r.id+'">حذف</button></span></div>'}).join("")+"</div>";
   }
@@ -2757,6 +2824,34 @@ function dlgRecurring(){
     toast(n?"تمت إضافة المتكررة وتوليد "+n+" عملية مستحقة":"تمت إضافة العملية المتكررة");
   });
 }
+function dlgReceiveSpecial(r){
+  const opts=accountOptions(r.currency);
+  if(!opts.length){toast("أضف حساباً بالجنيه المصري أولاً من قسم الحسابات لاستلام هذا الدخل",true);return}
+  openModal("تسجيل استلام: "+r.description,[
+    {name:"note",label:"",type:"note",value:"استحقاق "+r.nextDate+" — لن يتكرر تسجيل هذا الشهر"},
+    {name:"amount",label:"المبلغ المستلم ("+r.currency+")",type:"number",step:"0.01",min:"0",required:true,value:toMajor(r.amountMinor)},
+    {name:"accountId",label:"يُضاف إلى حساب",type:"select",required:true,options:opts},
+    {name:"date",label:"تاريخ الاستلام",type:"date",required:true,value:todayISO()}
+  ],data=>{
+    recordSpecialIncomeReceipt(S,r,data.accountId,data.date,Math.abs(toMinor(data.amount)));
+    toast("تم تسجيل الاستلام وإضافته للحساب");
+  },"تسجيل الاستلام");
+}
+function dlgEditSpecial(r){
+  openModal("تعديل دخل خاص",[
+    {name:"description",label:"الاسم",required:true,value:r.description},
+    {name:"amount",label:"المبلغ الشهري ("+r.currency+")",type:"number",step:"0.01",min:"0",required:true,value:toMajor(r.amountMinor)},
+    {name:"dueDay",label:"يوم الاستحقاق من الشهر (1–28)",type:"number",min:"1",required:true,value:r.dueDay||1}
+  ],data=>{
+    r.description=data.description.trim();
+    r.amountMinor=Math.abs(toMinor(data.amount));
+    const day=Math.min(28,Math.max(1,Math.round(Number(data.dueDay)||1)));
+    if(day!==(r.dueDay||1)){r.dueDay=day;
+      /* keep same month, move day; if that month already received, nextDate is next month so safe */
+      r.nextDate=r.nextDate.slice(0,8)+String(day).padStart(2,"0");}
+    toast("تم حفظ التعديل");
+  });
+}
 function dlgQuickAdd(){
   openModal("إضافة سريعة",[
     {name:"what",label:"ماذا تريد أن تضيف؟",type:"select",value:"expense",options:[
@@ -3051,7 +3146,9 @@ async function handleAction(act,id,btn){
     case "add-recurring":return dlgRecurring();
     case "toggle-recurring":{const r=S.recurring.find(x=>x.id===id);r.active=!r.active;
       if(r.active)runRecurring();await save();render();return}
-    case "del-recurring":return remove("recurring",r=>r.id===id,"حذف العملية المتكررة؟");
+    case "del-recurring":return remove("recurring",r=>r.id===id,"حذف هذا البند؟ ستبقى الاستلامات السابقة في السجل والحسابات.");
+    case "receive-special":return dlgReceiveSpecial(S.recurring.find(x=>x.id===id));
+    case "edit-special":return dlgEditSpecial(S.recurring.find(x=>x.id===id));
     case "add-asset":return dlgAsset();
     case "edit-asset":return dlgAsset(assetById(id));
     case "del-asset":return confirmDo("حذف الأصل وجدول أقساطه/دفعاته المرنة وحركاته المرتبطة؟",async()=>{
@@ -3144,7 +3241,7 @@ async function handleAction(act,id,btn){
       await save();render();return;
     case "wipe":return confirmDo("حذف كل البيانات نهائياً؟ لا يمكن التراجع. صدّر نسخة احتياطية أولاً إن احتجتها.",async()=>{
       if(!window.confirm("تأكيد أخير: حذف كل شيء؟"))return;
-      S=defaultState();await save();currentView="dashboard";render();toast("تم حذف كل البيانات")});
+      S=defaultState();S.settings.seededMahwarRentV1=true;await save();currentView="dashboard";render();toast("تم حذف كل البيانات")});
   }
 }
 document.querySelectorAll("[data-report-act]").forEach(btn=>{
