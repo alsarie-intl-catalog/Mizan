@@ -2116,7 +2116,7 @@ function buildAssetReportText(a){
 
 function viewSettings(){
   const secure=!!(window.crypto&&crypto.subtle);
-  return '<div class="grid cols2">'+cloudCardHTML()+
+  return '<div class="grid cols2">'+cloudCardHTML()+installLinkCardHTML()+
   '<div class="card"><h3>العملات وأسعار الصرف</h3>'+
     '<p class="muted small">سعر الصرف: 1 من العملة الأولى = كم من الثانية. لا تُجمع عملتان دون سعر.</p>'+
     S.currencies.map(c=>'<div class="list-item"><span><b>'+esc(c.code)+"</b> — "+esc(c.name)+"</span>"+
@@ -3364,6 +3364,41 @@ function cloudCardHTML(){
   }
   return '<div class="card"><h3>☁ النسخ الاحتياطي السحابي</h3>'+inner+'</div>';
 }
+/* ---------- fixed install link card (settings) ---------- */
+const MIZAN_INSTALL_URL="https://alsarie-intl-catalog.github.io/Mizan/";
+function installLinkCardHTML(){
+  return '<div class="card"><h3>🔗 رابط تثبيت ميزان</h3>'+
+    '<p class="muted small">احفظ الرابط ده عندك في مكان ثابت. لو غيّرت التليفون أو ضاع، '+
+    'افتح الرابط من التليفون الجديد وثبّت التطبيق، ثم سجّل دخولك بإيميلك فترجع بياناتك من النسخة السحابية.</p>'+
+    '<div dir="ltr" style="background:var(--surface2);border:1px solid var(--line);border-radius:11px;'+
+    'padding:12px;font-weight:700;word-break:break-all;text-align:left;user-select:all">'+
+    MIZAN_INSTALL_URL+'</div>'+
+    '<div class="toolbar" style="margin-top:12px">'+
+    '<button class="btn" data-act="copy-install-link">📋 نسخ الرابط</button>'+
+    '<button class="btn ghost" data-act="share-install-link">مشاركة الرابط</button></div>'+
+    '<p class="muted small">شاركه لنفسك على واتساب أو الإيميل عشان يفضل معاك بره التليفون.</p></div>';
+}
+async function copyInstallLink(){
+  try{
+    if(navigator.clipboard&&navigator.clipboard.writeText){
+      await navigator.clipboard.writeText(MIZAN_INSTALL_URL);
+    }else{
+      const ta=document.createElement("textarea");
+      ta.value=MIZAN_INSTALL_URL;ta.style.position="fixed";ta.style.opacity="0";
+      document.body.appendChild(ta);ta.select();
+      document.execCommand("copy");ta.remove();
+    }
+    toast("تم نسخ رابط تثبيت ميزان");
+  }catch(e){toast("تعذّر النسخ التلقائي — اضغط مطولاً على الرابط لنسخه",true)}
+}
+async function shareInstallLink(){
+  const text="رابط تثبيت تطبيق ميزان: "+MIZAN_INSTALL_URL;
+  if(navigator.share){
+    try{await navigator.share({title:"MIZAN | ميزان",text,url:MIZAN_INSTALL_URL});return}
+    catch(e){if(e&&e.name==="AbortError")return}
+  }
+  await copyInstallLink();
+}
 function initCloud(){
   cloudReady=true;
   window.addEventListener("online",()=>{
@@ -3542,6 +3577,8 @@ async function handleAction(act,id,btn){
     case "cloud-backup-now":return cloudBackupNow();
     case "cloud-restore":return cloudRestoreNow();
     case "cloud-resolve":if(cloudConflictRow)openCloudConflict(cloudConflictRow);return;
+    case "copy-install-link":return copyInstallLink();
+    case "share-install-link":return shareInstallLink();
     case "export-backup":return exportBackup();
     case "import-backup":return pickFile("backup-merge",".json,application/json");
     case "restore-backup":return pickFile("backup-replace",".json,application/json");
