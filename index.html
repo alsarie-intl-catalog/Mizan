@@ -174,7 +174,7 @@ label.field>span{display:block;font-size:13.5px;font-weight:700;margin-bottom:5p
   <aside class="sidebar">
     <div class="brand"><div class="logo">⚖</div><h1>MIZAN<small>ميزان — مالك وثروتك</small></h1></div>
     <nav id="sideNav"></nav>
-    <div class="foot">محلي بالكامل على جهازك.<br>لا حسابات، لا اشتراكات، لا تتبّع.<br>احتفظ بنسخة JSON احتياطية دورياً.</div>
+    <div class="foot">يعمل محلياً على جهازك، دون اشتراكات أو تتبّع.<br>النسخ السحابي اختياري من الإعدادات.<br><span id="cloudFootStatus"></span></div>
   </aside>
   <main class="main">
     <div class="topbar">
@@ -734,7 +734,7 @@ function idbSet(key,value){
     r.onsuccess=()=>resolve();r.onerror=()=>reject(r.error);
   });
 }
-async function save(){await idbSet(STATE_KEY,JSON.parse(JSON.stringify(S)))}
+async function save(){await idbSet(STATE_KEY,JSON.parse(JSON.stringify(S)));scheduleCloudBackup()}
 async function loadState(){
   const saved=await idbGet(STATE_KEY);
   const hadSeed=!!(saved&&saved.settings&&saved.settings.seededMahwarRentV1);
@@ -2116,7 +2116,7 @@ function buildAssetReportText(a){
 
 function viewSettings(){
   const secure=!!(window.crypto&&crypto.subtle);
-  return '<div class="grid cols2">'+
+  return '<div class="grid cols2">'+cloudCardHTML()+
   '<div class="card"><h3>العملات وأسعار الصرف</h3>'+
     '<p class="muted small">سعر الصرف: 1 من العملة الأولى = كم من الثانية. لا تُجمع عملتان دون سعر.</p>'+
     S.currencies.map(c=>'<div class="list-item"><span><b>'+esc(c.code)+"</b> — "+esc(c.name)+"</span>"+
@@ -2131,7 +2131,7 @@ function viewSettings(){
       (c.type==="income"?"دخل":"مصروف")+'</span></span><button class="btn small ghost" data-act="del-category" data-id="'+c.id+'">حذف</button></div>').join("")+
     '<div class="toolbar" style="margin-top:12px"><button class="btn small" data-act="add-category">＋ تصنيف</button></div></div>'+
   '<div class="card"><h3>النسخ الاحتياطي والنقل</h3>'+
-    '<p class="muted small">بياناتك محفوظة فقط على هذا الجهاز/المتصفح. صدّر نسخة JSON دورياً واحفظها في مكان آمن — بها تنقل بياناتك لجهاز آخر وتستعيدها عند الحاجة.</p>'+
+    '<p class="muted small">بياناتك محفوظة على هذا الجهاز/المتصفح، ومع النسخ السحابي أعلاه تُحفظ نسخة تلقائية على حسابك. نسخة JSON اليدوية تظل وسيلة نقل إضافية لجهاز آخر.</p>'+
     '<div class="toolbar"><button class="btn" data-act="export-backup">⬇ تصدير نسخة كاملة JSON</button>'+
     '<button class="btn ghost" data-act="import-backup">⬆ استيراد/دمج نسخة</button>'+
     '<button class="btn ghost" data-act="restore-backup">استعادة كاملة (استبدال)</button></div>'+
@@ -2152,8 +2152,8 @@ function viewSettings(){
     '<hr style="border-color:var(--line)"><p class="muted small">منطقة الخطر</p>'+
     '<button class="btn danger" data-act="wipe">حذف كل البيانات نهائياً</button></div>'+
   '<div class="card"><h3>عن ميزان</h3><p class="muted small">'+
-    "MIZAN | ميزان — تطبيق مالي شخصي مجاني بالكامل، يعمل محلياً على جهازك دون حسابات أو اشتراكات أو إرسال بيانات لأي جهة. "+
-    "البيانات في IndexedDB داخل متصفحك؛ مسح بيانات المتصفح يمسحها، لذا النسخة الاحتياطية JSON هي أمانك. لا توجد مزامنة تلقائية بين الأجهزة.</p></div>"+
+    "MIZAN | ميزان — تطبيق مالي شخصي مجاني بالكامل، يعمل محلياً على جهازك دون اشتراكات. النسخ السحابي اختياري: إن سجّلت دخولك بالإيميل تُحفظ نسخة احتياطية تلقائية على حسابك لاسترجاعها من أي تليفون. "+
+    "البيانات في IndexedDB داخل متصفحك؛ مسح بيانات المتصفح يمسحها من هذا الجهاز، لذا فعّل النسخ السحابي أو صدّر نسخة JSON دورياً.</p></div>"+
   "</div>";
 }
 
@@ -3043,6 +3043,337 @@ $("#filePicker").addEventListener("change",async e=>{
     else if(fileMode==="backup-replace")await importBackup(file,true);
   }catch(err){toast(err.message||String(err),true)}
 });
+/* ---------- Cloud backup (Supabase, optional) ----------
+   Local-first: the app opens and works fully offline with no account.
+   After email login, every save() schedules a debounced upload of the
+   whole state to the user's own row in public.mizan_backups (RLS own-row).
+   REST is used directly (no CDN library) so a failed library load can
+   never block boot. The publishable key is public by design; access is
+   governed by RLS + the user's access token. PIN hash/salt are stripped
+   from the cloud payload and the device PIN is preserved on restore. */
+/*CLOUD_PURE_START*/
+function cloudStripState(st){
+  const copy=JSON.parse(JSON.stringify(st));
+  if(copy.settings){delete copy.settings.pinHash;delete copy.settings.pinSalt}
+  return copy;
+}
+function isStateEmpty(st){
+  if(!st)return true;
+  const len=k=>Array.isArray(st[k])?st[k].length:0;
+  const recurring=(st.recurring||[]).filter(r=>r.seedKey!=="mahwar-rent-v1");
+  return !len("accounts")&&!len("transactions")&&!len("assets")&&!len("debts")&&
+    !len("installments")&&!len("budgets")&&!len("goals")&&!len("rates")&&!recurring.length;
+}
+function cloudStateHash(st){
+  const s=JSON.stringify(cloudStripState(st));
+  let h1=5381,h2=0;
+  for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);h1=((h1<<5)+h1+c)>>>0;h2=(c+(h2<<6)+(h2<<16)-h2)>>>0}
+  return s.length+":"+h1.toString(36)+":"+h2.toString(36);
+}
+function cloudDecision(o){
+  if(!o.cloudExists)return "upload";
+  if(o.sameData)return "none";
+  if(o.localEmpty)return "restore";
+  if(o.lastCloudBackupAt&&o.cloudUpdatedAt===o.lastCloudBackupAt)return "upload";
+  return "conflict";
+}
+/*CLOUD_PURE_END*/
+const CLOUD_URL="https://jboqlmrbgcxdexrwkbii.supabase.co";
+const CLOUD_KEY="sb_publishable_wdtwgiiuzTRy1ZT10ny5fw_Kfse1eaU";
+let cloudSession=null,cloudMeta={},cloudReady=false,cloudConflictRow=null;
+let cloudTimer=null,cloudUploading=false,cloudSuppress=false;
+let cloudStatusMsg="النسخ السحابي غير مفعّل — سجّل دخولك لتفعيله.";
+try{cloudSession=JSON.parse(localStorage.getItem("mizan-cloud-session")||"null")}catch(e){cloudSession=null}
+try{cloudMeta=JSON.parse(localStorage.getItem("mizan-cloud-meta")||"{}")}catch(e){cloudMeta={}}
+function cloudSaveSession(){
+  try{
+    if(cloudSession)localStorage.setItem("mizan-cloud-session",JSON.stringify(cloudSession));
+    else localStorage.removeItem("mizan-cloud-session");
+  }catch(e){}
+}
+function cloudSaveMeta(){try{localStorage.setItem("mizan-cloud-meta",JSON.stringify(cloudMeta))}catch(e){}}
+function fmtCloudDate(iso){
+  if(!iso)return "لا توجد بعد";
+  const d=new Date(iso);if(isNaN(d))return String(iso).slice(0,16).replace("T"," ");
+  return d.toLocaleString("ar-EG-u-nu-latn",{day:"numeric",month:"numeric",year:"numeric",hour:"numeric",minute:"2-digit"});
+}
+function setCloudStatus(msg){
+  cloudStatusMsg=msg;
+  const el=document.getElementById("cloudStatusEl");if(el)el.textContent=msg;
+  const foot=document.getElementById("cloudFootStatus");
+  if(foot)foot.textContent=cloudSession?msg:"";
+  const last=document.getElementById("cloudLastBackup");
+  if(last)last.textContent="آخر نسخة احتياطية سحابية: "+fmtCloudDate(cloudMeta.lastCloudBackupAt);
+}
+function cloudErrMsg(status,body){
+  const m=(body&&(body.msg||body.message||body.error_description||body.error))||"";
+  if(/invalid login credentials/i.test(m))
+    return "الإيميل أو الباسورد غير صحيح — أو لم تؤكّد إيميلك بعد من رسالة التأكيد.";
+  if(/email not confirmed/i.test(m))
+    return "لم تؤكّد إيميلك بعد — افتح رسالة التأكيد المرسلة لإيميلك واضغط رابط التأكيد، ثم سجّل دخولك.";
+  if(/already registered|already exists/i.test(m))
+    return "يوجد حساب بهذا الإيميل بالفعل — جرّب تسجيل الدخول.";
+  if(/password/i.test(m)&&/least|short|weak/i.test(m))
+    return "الباسورد قصير — اختر باسورد من 6 أحرف على الأقل.";
+  if(/rate limit|too many/i.test(m))
+    return "محاولات كثيرة في وقت قصير — انتظر دقائق ثم حاول مرة أخرى.";
+  if(status===401||status===403)return "انتهت جلسة الدخول — سجّل دخولك مرة أخرى من الإعدادات.";
+  return m||("تعذّر الاتصال بالسحابة (رمز "+status+") — بياناتك المحلية سليمة.");
+}
+async function cloudFetch(path,opts,useAuth){
+  opts=opts||{};
+  const headers=Object.assign({"apikey":CLOUD_KEY,"Content-Type":"application/json"},opts.headers||{});
+  if(useAuth&&cloudSession)headers["Authorization"]="Bearer "+cloudSession.access_token;
+  let res;
+  try{res=await fetch(CLOUD_URL+path,Object.assign({},opts,{headers}))}
+  catch(e){const err=new Error("offline");err.offline=true;throw err}
+  let body=null;const text=await res.text();
+  if(text){try{body=JSON.parse(text)}catch(e){body=null}}
+  if(!res.ok){const err=new Error(cloudErrMsg(res.status,body));err.status=res.status;throw err}
+  return body;
+}
+async function cloudRefreshSession(){
+  if(!cloudSession||!cloudSession.refresh_token)return false;
+  try{
+    const body=await cloudFetch("/auth/v1/token?grant_type=refresh_token",{
+      method:"POST",body:JSON.stringify({refresh_token:cloudSession.refresh_token})});
+    if(body&&body.access_token){
+      cloudSession={access_token:body.access_token,refresh_token:body.refresh_token,
+        expires_at:body.expires_at,user:body.user||cloudSession.user};
+      cloudSaveSession();return true;
+    }
+  }catch(e){if(e.offline)throw e}
+  return false;
+}
+async function cloudEnsureFresh(){
+  if(!cloudSession)return false;
+  const exp=(cloudSession.expires_at||0)*1000;
+  if(exp&&exp-Date.now()>60000)return true;
+  return cloudRefreshSession();
+}
+async function cloudFetchRow(){
+  if(!(await cloudEnsureFresh()))throw new Error("انتهت جلسة الدخول — سجّل دخولك مرة أخرى من الإعدادات.");
+  const uid=cloudSession.user.id;
+  const rows=await cloudFetch("/rest/v1/mizan_backups?select=data,updated_at&user_id=eq."+
+    encodeURIComponent(uid),{method:"GET"},true);
+  return Array.isArray(rows)&&rows.length?rows[0]:null;
+}
+async function uploadCloud(force){
+  if(!cloudSession||cloudUploading)return false;
+  const hash=cloudStateHash(S);
+  if(!force&&cloudMeta.lastSyncedHash===hash&&!cloudMeta.pending){
+    setCloudStatus("✅ محفوظ في السحابة — لا تغييرات جديدة.");return true;
+  }
+  cloudUploading=true;setCloudStatus("⏳ جارٍ الحفظ في السحابة…");
+  try{
+    if(!(await cloudEnsureFresh()))
+      throw new Error("انتهت جلسة الدخول — سجّل دخولك مرة أخرى من الإعدادات.");
+    const now=new Date().toISOString();
+    const payload={app:"MIZAN",kind:"cloud-backup",version:5,exportedAt:now,state:cloudStripState(S)};
+    const rows=await cloudFetch("/rest/v1/mizan_backups?on_conflict=user_id",{
+      method:"POST",
+      headers:{"Prefer":"resolution=merge-duplicates,return=representation"},
+      body:JSON.stringify({user_id:cloudSession.user.id,data:payload,updated_at:now})
+    },true);
+    const stored=Array.isArray(rows)&&rows.length?rows[0].updated_at:now;
+    cloudMeta={userId:cloudSession.user.id,lastCloudBackupAt:stored,
+      lastSyncedHash:hash,pending:false};
+    cloudSaveMeta();cloudConflictRow=null;
+    setCloudStatus("✅ تم الحفظ في السحابة — "+fmtCloudDate(stored));
+    return true;
+  }catch(err){
+    cloudMeta.pending=true;cloudSaveMeta();
+    setCloudStatus(err.offline
+      ?"📴 غير متصل — ستُرفع النسخة تلقائياً عند عودة النت."
+      :"⚠ تعذّر الحفظ السحابي: "+err.message);
+    if(force)throw err;
+    return false;
+  }finally{cloudUploading=false}
+}
+function scheduleCloudBackup(){
+  if(cloudSuppress||!cloudReady||!S)return;
+  cloudMeta.pending=true;cloudSaveMeta();
+  if(!cloudSession)return;
+  if(cloudConflictRow){
+    setCloudStatus("⚠ يوجد تعارض بين النسخة المحلية والسحابية — افتح الإعدادات لحلّه. لم يُمسح شيء.");
+    return;
+  }
+  setCloudStatus("⏳ تغييرات جديدة — ستُحفظ في السحابة خلال لحظات…");
+  clearTimeout(cloudTimer);
+  cloudTimer=setTimeout(()=>{uploadCloud(false)},1500);
+}
+async function applyCloudRow(row){
+  const st=migrateState(validateBackup(row.data));
+  const pinHash=S.settings.pinHash,pinSalt=S.settings.pinSalt;
+  S=migrateState(Object.assign(defaultState(),st));
+  if(!S.settings)S.settings=defaultState().settings;
+  if(pinHash){S.settings.pinHash=pinHash;S.settings.pinSalt=pinSalt}
+  cloudSuppress=true;
+  try{await save()}finally{cloudSuppress=false}
+  cloudMeta={userId:cloudSession.user.id,lastCloudBackupAt:row.updated_at,
+    lastSyncedHash:cloudStateHash(S),pending:false};
+  cloudSaveMeta();cloudConflictRow=null;
+  setCloudStatus("✅ تم استرجاع نسختك السحابية — "+fmtCloudDate(row.updated_at));
+  render();
+}
+function openCloudConflict(row){
+  cloudConflictRow=row;
+  setCloudStatus("⚠ يوجد تعارض بين النسخة المحلية والسحابية — اختر أيهما تستخدم. لم يُمسح شيء.");
+  if(document.getElementById("overlay").classList.contains("open"))return;
+  openModal("تعارض النسخ الاحتياطية",[
+    {name:"note",label:"",type:"note",
+     value:"وجدنا بيانات على هذا الجهاز ونسخة مختلفة في السحابة بتاريخ "+
+       fmtCloudDate(row.updated_at)+". لن نمسح شيئاً تلقائياً — اختر:"},
+    {name:"choice",label:"أي نسخة تستخدم؟",type:"select",required:true,options:[
+      {value:"cloud",label:"استخدام النسخة السحابية (استبدال بيانات هذا الجهاز)"},
+      {value:"local",label:"رفع بيانات هذا الجهاز إلى السحابة (استبدال السحابية)"}]}
+  ],async data=>{
+    if(data.choice==="cloud"){await applyCloudRow(row);toast("تم استرجاع النسخة السحابية")}
+    else{cloudConflictRow=null;await uploadCloud(true);toast("تم رفع بيانات هذا الجهاز إلى السحابة")}
+  },"تنفيذ الاختيار");
+}
+async function syncCloud(reason){
+  if(!cloudSession)return;
+  if(cloudMeta.userId&&cloudMeta.userId!==cloudSession.user.id){
+    cloudMeta={userId:cloudSession.user.id};cloudSaveMeta();
+  }
+  setCloudStatus("⏳ جارٍ فحص النسخة السحابية…");
+  let row;
+  try{row=await cloudFetchRow()}
+  catch(err){
+    setCloudStatus(err.offline
+      ?"📴 غير متصل — بياناتك المحلية سليمة وستُرفع النسخة عند عودة النت."
+      :"⚠ "+err.message);
+    return;
+  }
+  const cloudState=row&&row.data?(row.data.state||row.data):null;
+  const same=!!cloudState&&
+    JSON.stringify(cloudStripState(cloudState))===JSON.stringify(cloudStripState(S));
+  const decision=cloudDecision({
+    cloudExists:!!row,sameData:same,localEmpty:isStateEmpty(S),
+    cloudUpdatedAt:row?row.updated_at:null,
+    lastCloudBackupAt:cloudMeta.lastCloudBackupAt||null,
+    pendingLocal:!!cloudMeta.pending});
+  if(decision==="none"){
+    cloudMeta={userId:cloudSession.user.id,lastCloudBackupAt:row.updated_at,
+      lastSyncedHash:cloudStateHash(S),pending:false};
+    cloudSaveMeta();cloudConflictRow=null;
+    setCloudStatus("✅ نسختك السحابية محدّثة — "+fmtCloudDate(row.updated_at));
+  }else if(decision==="upload"){
+    await uploadCloud(false);
+  }else if(decision==="restore"){
+    await applyCloudRow(row);
+    toast("تم استرجاع بياناتك من السحابة");
+  }else{
+    openCloudConflict(row);
+  }
+  if(currentView==="settings")render();
+}
+function dlgCloudAuth(mode){
+  const lastEmail=(()=>{try{return localStorage.getItem("mizan-cloud-email")||""}catch(e){return ""}})();
+  const fields=[
+    {name:"email",label:"الإيميل",type:"email",required:true,value:lastEmail,
+     placeholder:"example@mail.com"},
+    {name:"password",label:"الباسورد",type:"password",required:true,
+     hint:mode==="signup"?"اختر باسورد من 6 أحرف على الأقل واحتفظ به — به تدخل من أي تليفون.":""}
+  ];
+  if(mode==="signup")fields.push(
+    {name:"confirm",label:"تأكيد الباسورد",type:"password",required:true});
+  openModal(mode==="signup"?"إنشاء حساب النسخ السحابي":"تسجيل الدخول للنسخ السحابي",
+    fields,async data=>{
+      const email=data.email.trim().toLowerCase();
+      if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))throw new Error("أدخل إيميلاً صحيحاً");
+      if(data.password.length<6)throw new Error("الباسورد يجب أن يكون 6 أحرف على الأقل");
+      if(mode==="signup"&&data.password!==data.confirm)
+        throw new Error("تأكيد الباسورد لا يطابق الباسورد");
+      try{localStorage.setItem("mizan-cloud-email",email)}catch(e){}
+      if(mode==="signup"){
+        const body=await cloudFetch("/auth/v1/signup",{method:"POST",
+          body:JSON.stringify({email,password:data.password})});
+        if(body&&body.access_token){
+          cloudSession={access_token:body.access_token,refresh_token:body.refresh_token,
+            expires_at:body.expires_at,user:body.user};
+          cloudSaveSession();toast("تم إنشاء الحساب وتسجيل الدخول");
+          await syncCloud("signup");return;
+        }
+        if(body&&body.user&&Array.isArray(body.user.identities)&&!body.user.identities.length)
+          throw new Error("يوجد حساب بهذا الإيميل بالفعل — سجّل دخولك بدل إنشاء حساب.");
+        toast("تم إنشاء الحساب — افتح إيميلك واضغط رابط التأكيد، ثم سجّل دخولك هنا.");
+        setCloudStatus("📧 بانتظار تأكيد الإيميل — اضغط رابط التأكيد في رسالة الإيميل، ثم سجّل دخولك.");
+        return;
+      }
+      const body=await cloudFetch("/auth/v1/token?grant_type=password",{method:"POST",
+        body:JSON.stringify({email,password:data.password})});
+      if(!body||!body.access_token)throw new Error("تعذّر تسجيل الدخول — حاول مرة أخرى.");
+      cloudSession={access_token:body.access_token,refresh_token:body.refresh_token,
+        expires_at:body.expires_at,user:body.user};
+      cloudSaveSession();toast("تم تسجيل الدخول");
+      await syncCloud("login");
+    },mode==="signup"?"إنشاء الحساب":"تسجيل الدخول");
+}
+async function cloudLogout(){
+  if(cloudMeta.pending&&!window.confirm(
+    "توجد تغييرات لم تُرفع إلى السحابة بعد. تسجيل الخروج الآن؟ ستبقى بياناتك على هذا الجهاز."))
+    return;
+  try{await cloudFetch("/auth/v1/logout",{method:"POST",body:"{}"},true)}catch(e){}
+  cloudSession=null;cloudSaveSession();cloudConflictRow=null;
+  setCloudStatus("تم تسجيل الخروج — بياناتك على هذا الجهاز كما هي، والنسخة السحابية محفوظة.");
+  render();toast("تم تسجيل الخروج");
+}
+async function cloudBackupNow(){
+  if(!cloudSession){dlgCloudAuth("login");return}
+  if(cloudConflictRow&&!window.confirm(
+    "يوجد تعارض: النسخ الاحتياطي الآن سيستبدل النسخة السحابية ("+
+    fmtCloudDate(cloudConflictRow.updated_at)+") ببيانات هذا الجهاز. متابعة؟"))return;
+  cloudConflictRow=null;
+  await uploadCloud(true);
+  toast("تم النسخ الاحتياطي إلى السحابة");
+  if(currentView==="settings")render();
+}
+async function cloudRestoreNow(){
+  if(!cloudSession){dlgCloudAuth("login");return}
+  setCloudStatus("⏳ جارٍ جلب النسخة السحابية…");
+  const row=await cloudFetchRow();
+  if(!row){setCloudStatus("لا توجد نسخة سحابية بعد — اضغط «نسخ احتياطي الآن» أولاً.");
+    toast("لا توجد نسخة سحابية بعد",true);return}
+  if(!window.confirm("استرجاع من السحابة: سيُستبدل كل ما على هذا الجهاز بالنسخة السحابية بتاريخ "+
+    fmtCloudDate(row.updated_at)+". متابعة؟")){
+    setCloudStatus("أُلغي الاسترجاع — لم يتغير شيء.");return;
+  }
+  await applyCloudRow(row);
+  toast("تم الاسترجاع من السحابة");
+}
+function cloudCardHTML(){
+  let inner='<p class="muted small">نسخة احتياطية تلقائية على حسابك بالإيميل والباسورد. '+
+    'لو غيّرت التليفون أو ضاعت النسخة، سجّل دخولك من التليفون الجديد وترجع بياناتك. '+
+    'التطبيق يعمل محلياً كالمعتاد حتى بدون نت، وتُرفع النسخة عند عودة الاتصال.</p>';
+  if(cloudSession){
+    inner+='<p>مسجّل الدخول بـ <b dir="ltr">'+esc(cloudSession.user.email||"")+'</b></p>'+
+      '<p class="small" id="cloudStatusEl">'+esc(cloudStatusMsg)+'</p>'+
+      '<p class="small" id="cloudLastBackup">آخر نسخة احتياطية سحابية: '+
+        esc(fmtCloudDate(cloudMeta.lastCloudBackupAt))+'</p>'+
+      '<div class="toolbar"><button class="btn" data-act="cloud-backup-now">☁ نسخ احتياطي الآن</button>'+
+      '<button class="btn ghost" data-act="cloud-restore">استرجاع من السحابة</button>'+
+      (cloudConflictRow?'<button class="btn ghost" data-act="cloud-resolve">حل تعارض النسخ</button>':"")+
+      '<button class="btn ghost" data-act="cloud-logout">تسجيل خروج</button></div>';
+  }else{
+    inner+='<p class="small" id="cloudStatusEl">'+esc(cloudStatusMsg)+'</p>'+
+      '<div class="toolbar"><button class="btn" data-act="cloud-signup">إنشاء حساب جديد</button>'+
+      '<button class="btn ghost" data-act="cloud-login">تسجيل الدخول</button></div>'+
+      '<p class="muted small">أول مرة: أنشئ الحساب بإيميلك وباسورد تختاره، ثم أكّد إيميلك من الرسالة التي تصلك، وبعدها سجّل دخولك.</p>';
+  }
+  return '<div class="card"><h3>☁ النسخ الاحتياطي السحابي</h3>'+inner+'</div>';
+}
+function initCloud(){
+  cloudReady=true;
+  window.addEventListener("online",()=>{
+    if(cloudSession&&!cloudConflictRow)syncCloud("online");
+  });
+  if(cloudSession){
+    setCloudStatus("مسجّل الدخول — جارٍ فحص النسخة السحابية…");
+    syncCloud("boot").catch(()=>{});
+  }
+}
 /* ---------- PIN lock (SHA-256 via crypto.subtle) ---------- */
 async function hashPIN(pin,salt){
   if(!(window.crypto&&crypto.subtle))
@@ -3205,6 +3536,12 @@ async function handleAction(act,id,btn){
     case "asset-report":return openAssetReport(assetById(id));
     case "opening-payments":return dlgOpeningPayments(assetById(id));
     case "print":return printReport();
+    case "cloud-signup":return dlgCloudAuth("signup");
+    case "cloud-login":return dlgCloudAuth("login");
+    case "cloud-logout":return cloudLogout();
+    case "cloud-backup-now":return cloudBackupNow();
+    case "cloud-restore":return cloudRestoreNow();
+    case "cloud-resolve":if(cloudConflictRow)openCloudConflict(cloudConflictRow);return;
     case "export-backup":return exportBackup();
     case "import-backup":return pickFile("backup-merge",".json,application/json");
     case "restore-backup":return pickFile("backup-replace",".json,application/json");
@@ -3241,7 +3578,7 @@ async function handleAction(act,id,btn){
       await save();render();return;
     case "wipe":return confirmDo("حذف كل البيانات نهائياً؟ لا يمكن التراجع. صدّر نسخة احتياطية أولاً إن احتجتها.",async()=>{
       if(!window.confirm("تأكيد أخير: حذف كل شيء؟"))return;
-      S=defaultState();S.settings.seededMahwarRentV1=true;await save();currentView="dashboard";render();toast("تم حذف كل البيانات")});
+      S=defaultState();S.settings.seededMahwarRentV1=true;cloudSuppress=true;try{await save()}finally{cloudSuppress=false}currentView="dashboard";render();toast("تم حذف كل البيانات من هذا الجهاز — النسخة السحابية لم تُمسّ")});
   }
 }
 document.querySelectorAll("[data-report-act]").forEach(btn=>{
@@ -3271,6 +3608,7 @@ $("#baseCurrencySel").onchange=async e=>{
       if(window.crypto&&crypto.subtle)showLock();
       else showPinUnavailableWarning();
     }
+    initCloud();
     if(window.__mizanBootDone)window.__mizanBootDone();
   }catch(err){
     document.getElementById("view").innerHTML='<div class="card"><div class="empty">'+
